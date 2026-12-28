@@ -15,12 +15,15 @@ from typing import Callable
 import numpy as np
 
 from .foliage import attenuate_paths
+from .handover import analyze_handover, step_durations
 from .models import (
     BuildingFootprint,
     ChannelMetrics,
     CoveragePreflight,
     CoverageStats,
     ENUVector,
+    HandoverAnalysis,
+    HandoverConfig,
     PropagationPath,
     RadioMapCell,
     RadioMapGrid,
@@ -33,7 +36,7 @@ from .models import (
 )
 from .runtime_env import trace_paths_for_runtime
 from .scene_build import (
-    CompiledScene, _TerrainIndex, build_compiled_scene, build_scene, building_roofs, compile_scene,
+    GROUND_BSDF_ID, GROUND_MATERIAL, MATERIAL_MAP, CompiledScene, _TerrainIndex, build_compiled_scene, build_scene, building_roofs, compile_scene,
     foliage_crowns, inspect_scene, resolved_rf_role, terrain_elevations,
 )
 from .solver_runtime import solver_runtime
@@ -321,6 +324,46 @@ def _rx_path_power(a_path: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return power, reference
 
 
+def _material_hits(scene, paths, shape):
+    """Join native interaction slots to *this solve's* scene objects, never by geometry or path rank."""
+    if scene is None or not all(shape):
+        return None
+    try:
+        ids = to_numpy(paths.objects)
+        if ids.shape != shape or ids.dtype.kind not in "iu":
+            return None
+        table = {}
+        for obj in scene.objects.values():
+            ident = obj.object_id
+            if not isinstance(ident, (int, np.integer)) or not 0 <= int(ident) < 0xffffffff:
+                continue
+            name = obj.radio_material.name
+            if name == GROUND_BSDF_ID:
+                name = GROUND_MATERIAL
+            # A custom BSDF hash isn't a Studio material ID. Reject ambiguous joins as well.
+            table[int(ident)] = name if name in MATERIAL_MAP and ident not in table else None
+        return ids, table
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+        # Some older backends don't expose consistent per-interaction shape data.
+        return None
+
+
+def _path_materials(hits, rx, tx, p, bounces):
+    if hits is None:
+        return []
+    ids, table = hits
+    values = []
+    for depth, kind in bounces:
+        # Sensing can encode a target index. An edge may have two different surfaces.
+        if kind not in (1, 2, 4):
+            return []
+        material = table.get(int(ids[depth, rx, tx, p]))
+        if not material:
+            return []
+        values.append(material)
+    return values
+
+
 def _build_paths(
     valid: np.ndarray,
     tau: np.ndarray,
@@ -336,6 +379,7 @@ def _build_paths(
     rx_pos: list[float],
     power_dbm: float,
     tx_id: str | None = None,
+    *, hits=None, pair=(0, 0),
 ) -> tuple[list[PropagationPath], float]:
     """Turn one receiver's per-path arrays into PropagationPath objects.
 
@@ -359,10 +403,12 @@ def _build_paths(
         bounce_pts: list[ENUVector] = []
         order = 0
         kinds: list[int] = []
+        slots = []
         for d in range(depth):
             itype = int(interactions[d, p])
             if itype == 0:  # InteractionType.NONE
                 continue
+            slots.append((d, itype))
             v = vertices[d, p]
             if not np.all(np.isfinite(v)):
                 continue
@@ -370,6 +416,7 @@ def _build_paths(
             order += 1
             kinds.append(itype)
 
+        materials = _path_materials(hits, *pair, p, slots) if len(slots) == order else []
         points = [tx_vec, *bounce_pts, rx_vec]
         distance = float(sum(
             math.dist((points[i].x, points[i].y, points[i].z),
@@ -394,8 +441,10 @@ def _build_paths(
             pathLossDb=path_loss,
             receivedPowerDbm=rx_power,
             delayNs=float(tau[p]) * 1e9,
+            dopplerHz=float(doppler[p]) if np.isfinite(doppler[p]) else None,
             phasesRad=[float(np.angle(phase_reference[p]))],
-            materialsReached=[],
+            materialsReached=materials,
+            materialSource="sionna_scene_object" if materials else None,
             interactionKinds=[_INTERACTION_NAMES.get(k, "other") for k in kinds],
             aodAzimuthDeg=aod_az, aodElevationDeg=aod_el,
             aoaAzimuthDeg=aoa_az, aoaElevationDeg=aoa_el,
@@ -480,7 +529,8 @@ def _solve_at(
     # the metrics would understate path count and delay spread.
     return _build_paths(valid, tau, a_path, doppler, interactions, vertices,
                         theta_t, phi_t, theta_r, phi_r,
-                        tx_pos, rx_pos, power_dbm, tx_id=tx_id)
+                        tx_pos, rx_pos, power_dbm, tx_id=tx_id,
+                        hits=_material_hits(scene, paths, (depth, 1, 1, num_paths)))
 
 
 def _trace_batched(
@@ -516,6 +566,7 @@ def _summarize_batched(
     tx_specs: list[_TxSpec],
     rx_positions: list[list[float]],
     n_tx_ant: int,
+    *, scene=None,
 ) -> list[list[tuple[list[PropagationPath], float]]]:
     """Reduce native synthetic-array Paths to [rx][tx] rays and max Doppler."""
     valid = to_numpy(paths.valid).astype(bool)     # (num_rx, num_tx, num_paths)
@@ -527,6 +578,7 @@ def _summarize_batched(
     inter = to_numpy(paths.interactions)
     vert = to_numpy(paths.vertices)
     depth = vert.shape[0]
+    hits = _material_hits(scene, paths, (depth, num_rx, num_tx, num_paths))
     try:
         dopp = to_numpy(paths.doppler)
     except Exception:
@@ -565,7 +617,7 @@ def _summarize_batched(
             per_tx.append(_build_paths(valid_rt, tau_rt, a_path_rt, dopp_rt, inter_rt, vert_rt,
                                        tt_rt, pt_rt, tr_rt, pr_rt,
                                        spec.pos, rx_positions[r], spec.power_dbm,
-                                       tx_id=spec.id))
+                                       tx_id=spec.id, hits=hits, pair=(r, t)))
         results.append(per_tx)
     return results
 
@@ -582,7 +634,7 @@ def _solve_batched(
     crowns=(),
 ) -> list[list[tuple[list[PropagationPath], float]]]:
     paths = _trace_batched(scene, tx_specs, rx_positions, rx_velocities, max_depth, opts, crowns=crowns)
-    return _summarize_batched(paths, tx_specs, rx_positions, n_tx_ant)
+    return _summarize_batched(paths, tx_specs, rx_positions, n_tx_ant, scene=scene)
 
 
 def solve_link(req: SolveRequest) -> tuple[list[PropagationPath], ChannelMetrics]:
@@ -1125,53 +1177,9 @@ def solve_mobility(req) -> tuple[list, dict, "HandoverAnalysis | None"]:
         "samplesPerSource": int(req.options.pathSamplesPerSource),
         "seed": int(req.options.pathSeed),
     }
-    return steps, execution, _handover_analysis(req, steps, tx_specs, rx_positions, speed_ms)
-
-
-def _handover_analysis(req, steps: list, tx_specs: list[_TxSpec],
-                       rx_positions: list[list[float]], speed_ms: float,
-                       *, time_seconds: list[float] | None = None):
-    """A3 hysteresis/TTT association over the solved per-Tx RSS series.
-
-    Post-processing only (no GPU): meaningful with ≥ 2 transmitters, else None.
-    """
-    from .handover import a3_association, step_durations
-    from .models import HandoverAnalysis, HandoverConfig, HandoverEvent
-
-    if len(tx_specs) < 2 or not steps:
-        return None
-    cfg = getattr(req, "handover", None) or HandoverConfig()
-    rss = [[m.receivedPowerDbm for m in s.perTx] for s in steps]
-    durations = (step_durations(rx_positions, speed_ms) if time_seconds is None else
-                 [0.0, *(end - start for start, end in zip(time_seconds, time_seconds[1:]))])
-    result = a3_association(
-        rss, durations,
-        hysteresis_db=float(cfg.hysteresisDb),
-        ttt_s=float(cfg.timeToTriggerMs) / 1000.0,
-        ping_pong_window_s=float(cfg.pingPongWindowS),
-    )
-
-    def _tx_id(i: int) -> str:
-        return tx_specs[i].id or f"tx_{i}"
-
-    def _tx_name(i: int) -> str:
-        return tx_specs[i].name or f"Tx {i + 1}"
-
-    events = [HandoverEvent(stepIndex=e["stepIndex"], timeS=e["timeS"],
-                            fromTxId=_tx_id(e["fromIdx"]), fromTxName=_tx_name(e["fromIdx"]),
-                            toTxId=_tx_id(e["toIdx"]), toTxName=_tx_name(e["toIdx"]),
-                            pingPong=e["pingPong"])
-              for e in result["events"]]
-    return HandoverAnalysis(
-        hysteresisDb=float(cfg.hysteresisDb),
-        timeToTriggerMs=float(cfg.timeToTriggerMs),
-        pingPongWindowS=float(cfg.pingPongWindowS),
-        servingTxIds=[_tx_id(i) if i >= 0 else None for i in result["servingIdx"]],
-        events=events,
-        handoverCount=len(events),
-        pingPongCount=sum(1 for e in events if e.pingPong),
-        instantaneousChangeCount=int(result["instantaneousChanges"]),
-    )
+    analysis = analyze_handover([step.perTx for step in steps], step_durations(rx_positions, speed_ms),
+                                getattr(req, "handover", None) or HandoverConfig())
+    return steps, execution, analysis
 
 
 def _az_el(theta_rad: float, phi_rad: float) -> tuple[float | None, float | None]:

@@ -1,4 +1,5 @@
 """CSI artifact and tensor regression checks without a ray-tracing runtime."""
+from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -104,9 +105,9 @@ class TestCsiArtifacts(unittest.TestCase):
                            (2, 1, 1, 1, 2, 3), {}, output_mode="cir")
 
     def test_no_paths_produces_valid_zero_frequency_response(self):
-        with TemporaryDirectory() as folder:
-            shape = (2, 1, 1, 1, 2, 3)
-            for output_mode in ("cir_cfr", "cir"):
+        shape = (2, 1, 1, 1, 2, 3)
+        for output_mode in ("cir_cfr", "cir"):
+            with TemporaryDirectory() as folder:
                 with self.subTest(output=output_mode):
                     _, curves, path_count, _ = _write_csi(
                         Path(folder), _Paths(path_count=0), np.arange(3), True, True, shape, {},
@@ -128,10 +129,12 @@ class TestCsiArtifacts(unittest.TestCase):
         folder = Path(directory.name)
         np.savez_compressed(folder / "csi.npz", h_freq=np.ones(1))
         csi_bytes = (folder / "csi.npz").read_bytes()
-        run = CsiRun(directory, {"txIds": ["ap1", "ap2"]}, {"runId": "test"}, [], np.array([]), np.array([]))
+        run = CsiRun(directory, {"txIds": ["ap1", "ap2"]},
+                     {"runId": "test", "files": {"csi.npz": sha256(csi_bytes).hexdigest()}},
+                     [], np.array([]), np.array([]))
         for rate in (0, 42.5):
-            run.write_export(folder / "export.zip", {"ap1": rate})
-            with zipfile.ZipFile(folder / "export.zip") as archive:
+            run.write_export(folder / f"export-{rate}.zip", {"ap1": rate})
+            with zipfile.ZipFile(folder / f"export-{rate}.zip") as archive:
                 self.assertEqual(archive.read("csi.npz"), csi_bytes)
                 manifest = json.loads(archive.read("manifest.json"))
                 self.assertEqual(manifest["fronthaulMbpsByTxId"], {"ap1": rate, "ap2": None})

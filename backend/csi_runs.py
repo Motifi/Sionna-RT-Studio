@@ -2,17 +2,19 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from functools import partial
 import hashlib
+from io import BytesIO
 import json
 import math
 from pathlib import Path
 import shutil
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 import time
-from typing import Literal
+from typing import BinaryIO, Literal
 from uuid import UUID, uuid4
 import zipfile
 
@@ -20,14 +22,16 @@ import numpy as np
 from pydantic import BaseModel, Field, FiniteFloat, model_validator
 from pydantic_core import to_jsonable_python
 
+from .archive_fs import Directory, Stage
+from .handover import analyze_handover
 from .models import (
     BuildingFootprint, ChannelMetrics, ENUVector, GeoAnchor, HandoverConfig, MaterialConfig,
-    PropagationPath, Receiver, SolverOptions, Transmitter,
+    HandoverAnalysis, MobilityStep, PropagationPath, Receiver, SolverOptions, Transmitter, TxLinkMetrics,
 )
 from .scene_build import FoliageCrown, build_scene, build_scene_dir, foliage_crowns, inspect_scene
 from .solver_runtime import package_version, solver_runtime
 from .solver import (
-    MAX_PATHS, _TxSpec, _channel_metrics, _device_positions, _handover_analysis, _mobility_positions,
+    MAX_PATHS, _TxSpec, _channel_metrics, _device_positions, _mobility_positions,
     _mobility_step, _resolve_tx_specs, _set_rx_array, _set_tx_array,
     _summarize_batched, _trace_batched, _uniform_array_size, to_numpy,
 )
@@ -38,6 +42,7 @@ _MAX_CIR_BYTES = 512 * 1024 * 1024
 _CFR_CHUNK_BYTES = 64 * 1024 * 1024
 _CIR_CURVE_CHUNK_BYTES = 16 * 1024 * 1024
 _MAX_LINK_SNAPSHOTS = 4096
+EXTRA_PATHS_FILE = "extra-paths.zip"
 _MAX_CURVE_POINTS = 256
 _COMPLEX_BYTES = np.dtype(np.complex64).itemsize
 _CsiCheckpoint = Callable[[Literal["tracing", "processing", "saving"]], None]
@@ -141,15 +146,34 @@ def _preview_indices(summary: dict, sample_index: int, tx_id: str, rx_id: str) -
     return summary["rxIds"].index(rx_id), summary["txIds"].index(tx_id)
 
 
-def _write_export(directory: Path, destination: Path, manifest: dict,
+def _write_export(directory: Path | Directory, destination: Path | BinaryIO, manifest: dict,
                   fronthaul: dict[str, float | None] | None) -> None:
     if fronthaul is not None:
         manifest = {**manifest, "fronthaulMbpsByTxId": _fronthaul_by_tx(manifest["txIds"], fronthaul)}
-    with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_STORED) as archive:
-        # Already-compressed CSI is streamed unchanged from the calculation.
-        for member in manifest.get("files", ("csi.npz",)):
-            archive.write(directory / member, member)
-        archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+    # Hash exactly the stream copied into a private ZIP. A failed member must
+    # never leave a readable partial download or truncate the destination.
+    if isinstance(directory, Path):
+        directory = Directory.open(directory)
+    # The HTTP route already owns an anonymous file. Keep that descriptor
+    # through the final response instead of opening a download by name.
+    with (TemporaryFile() if isinstance(destination, Path) else nullcontext(destination)) as scratch:
+        with zipfile.ZipFile(scratch, "w", compression=zipfile.ZIP_STORED) as archive:
+            for member, expected in manifest["files"].items():
+                if member == "manifest.json":
+                    raise ValueError("Conflicting export inventory")
+                file = directory.member(member)
+                digest = hashlib.sha256()
+                with file.open("rb") as src, archive.open(member, "w") as out:
+                    for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                        out.write(chunk)
+                if digest.hexdigest() != expected:
+                    raise ValueError("CSI export checksum mismatch")
+            archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+        if isinstance(destination, Path):
+            scratch.seek(0)
+            with destination.open("xb") as sink:
+                shutil.copyfileobj(scratch, sink)
 
 
 @dataclass
@@ -158,18 +182,58 @@ class _Link:
     metrics: ChannelMetrics
 
 
+def _write_additional_paths(directory: Path | Directory, traced: list[list[tuple[list[PropagationPath], float]]],
+                            checkpoint: _CsiCheckpoint | None = None) -> None:
+    """Store overflow geometry locally, outside the CSI replay bundle and hot playback path."""
+    if not any(len(rays) > MAX_PATHS for row in traced for rays, _ in row):
+        return
+    with (directory / EXTRA_PATHS_FILE).open("xb") as file, zipfile.ZipFile(
+            file, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as extra:
+        for row_index, row in enumerate(traced):
+            for tx_index, (rays, _) in enumerate(row):
+                if len(rays) <= MAX_PATHS:
+                    continue
+                if checkpoint is not None:
+                    checkpoint("saving")
+                extra.writestr(f"{row_index}/{tx_index}.json", _json_bytes(rays[MAX_PATHS:]))
+
+
+def _with_additional_paths(directory: Path | Directory, preview: dict, row_index: int, tx_index: int,
+                           *, checked: bytes | None = None) -> dict:
+    # Old history never advertised additional geometry. Retain exactly what
+    # was saved, including full-link KPIs and a possibly truncated path list.
+    if not preview.get("morePathsAvailable"):
+        return preview
+    with (BytesIO(checked) if checked is not None else (directory / EXTRA_PATHS_FILE).open("rb")) as file, \
+            zipfile.ZipFile(file) as extra:
+        rays = json.loads(extra.read(f"{row_index}/{tx_index}.json"))
+    metrics = preview["metrics"]
+    count = metrics.numPaths if isinstance(metrics, ChannelMetrics) else metrics["numPaths"]
+    if len(rays) + len(preview["paths"]) != count:
+        raise ValueError("Stored ray count does not match the CSI link")
+    return {**preview, "paths": [*preview["paths"], *rays], "morePathsAvailable": False}
+
+
 @dataclass
 class CsiRun:
-    directory: TemporaryDirectory
+    directory: TemporaryDirectory | Stage
     summary: dict
     manifest: dict
     links: list[list[_Link]]
     curve_frequencies: np.ndarray
     curves_db: np.ndarray
 
-    def preview(self, sample_index: int, tx_id: str, rx_id: str) -> dict:
+    @property
+    def storage(self) -> Directory | Path:
+        return self.directory.storage if isinstance(self.directory, Stage) else Path(self.directory.name)
+
+    def preview(self, sample_index: int, tx_id: str, rx_id: str, *, all_paths: bool = False) -> dict:
         rx_index, tx_index = _preview_indices(self.summary, sample_index, tx_id, rx_id)
-        return self.preview_at(sample_index, rx_index, tx_index)
+        preview = self.preview_at(sample_index, rx_index, tx_index)
+        if not all_paths:
+            return preview
+        row_index = sample_index * len(self.summary["rxIds"]) + rx_index
+        return _with_additional_paths(self.storage, preview, row_index, tx_index)
 
     def preview_at(self, sample_index: int, rx_index: int, tx_index: int) -> dict:
         # PathSolver uses its receiver axis for waypoints in a trajectory run.
@@ -177,14 +241,16 @@ class CsiRun:
         curve = self.curves_db[sample_index, rx_index, tx_index]
         return {
             "paths": link.paths,
+            "morePathsAvailable": (link.metrics.numPaths > len(link.paths)
+                                   and (self.storage / EXTRA_PATHS_FILE).is_file()),
             "metrics": link.metrics,
             "frequenciesHz": self.curve_frequencies.tolist(),
             "magnitudeDb": [float(value) if np.isfinite(value) else None for value in curve],
         }
 
-    def write_export(self, destination: Path, fronthaul: dict[str, float | None] | None) -> None:
+    def write_export(self, destination: Path | BinaryIO, fronthaul: dict[str, float | None] | None) -> None:
         manifest = {"txIds": self.summary["txIds"], **self.manifest}
-        _write_export(Path(self.directory.name), destination, manifest, fronthaul)
+        _write_export(self.storage, destination, manifest, fronthaul)
 
 
 def _run_axes(native: np.ndarray, moving: bool, *, axis: int) -> np.ndarray:
@@ -228,7 +294,7 @@ def _cir_curves(a: np.ndarray, tau: np.ndarray, valid: np.ndarray,
     return curves
 
 
-def _write_csi(directory: Path, paths, frequencies: np.ndarray, moving: bool, normalize: bool,
+def _write_csi(directory: Path | Directory, paths, frequencies: np.ndarray, moving: bool, normalize: bool,
                shape: tuple[int, ...], metadata: dict[str, np.ndarray], *,
                output_mode: Literal["cir_cfr", "cir"] = "cir_cfr",
                checkpoint: Callable[[], None] | None = None) -> tuple[np.ndarray, np.ndarray, int, int]:
@@ -261,7 +327,8 @@ def _write_csi(directory: Path, paths, frequencies: np.ndarray, moving: bool, no
         curves_db = _cir_curves(a, tau, valid, curve_frequencies)
         if checkpoint is not None:
             checkpoint()
-        np.savez_compressed(directory / "csi.npz", **arrays)
+        with (directory / "csi.npz").open("xb") as output_file:
+            np.savez_compressed(output_file, **arrays)
         return curve_frequencies, curves_db, path_count, output_bytes
 
     # CFR calculation broadcasts over paths as well as frequency, so size the
@@ -271,9 +338,10 @@ def _write_csi(directory: Path, paths, frequencies: np.ndarray, moving: bool, no
         raise ValueError("The ray set is too large for dense CFR computation. "
                          "Choose CIR only or reduce antennas, samples, or interaction depth")
     chunk_size = max(1, _CFR_CHUNK_BYTES // per_frequency_bytes)
-    output = np.lib.format.open_memmap(directory / "cfr.npy", mode="w+", dtype=np.complex64, shape=shape)
     curves_db = np.full((time_count, rx_count, tx_count, len(curve_indices)), -np.inf, dtype=np.float32)
-    try:
+    # Scratch is process-owned and anonymous; no unlink by a mutable archive path.
+    with TemporaryFile() as scratch:
+        output = np.memmap(scratch, mode="w+", dtype=np.complex64, shape=shape)
         for start in range(0, frequency_count, chunk_size):
             if checkpoint is not None:
                 checkpoint()
@@ -289,10 +357,9 @@ def _write_csi(directory: Path, paths, frequencies: np.ndarray, moving: bool, no
                     curves_db[..., left:right] = 10.0 * np.log10(power)
         if checkpoint is not None:
             checkpoint()
-        np.savez_compressed(directory / "csi.npz", h_freq=output, **arrays)
-    finally:
+        with (directory / "csi.npz").open("xb") as output_file:
+            np.savez_compressed(output_file, h_freq=output, **arrays)
         del output
-        (directory / "cfr.npy").unlink(missing_ok=True)
     return curve_frequencies, curves_db, path_count, output_bytes
 
 
@@ -305,7 +372,7 @@ class _ResolvedInputs:
     time_seconds: list[float]
 
 
-def _calculate_csi(directory: Path, req: CsiRunRequest, scene, resolved: _ResolvedInputs, *,
+def _calculate_csi(directory: Path | Directory, req: CsiRunRequest, scene, resolved: _ResolvedInputs, *,
                    checkpoint: _CsiCheckpoint | None = None):
     """Trace and write the same NPZ layout in Studio and in a replay bundle."""
     from sionna.rt import subcarrier_frequencies
@@ -347,25 +414,31 @@ def _calculate_csi(directory: Path, req: CsiRunRequest, scene, resolved: _Resolv
 
 # Copy the implementation used for this run now, so later upgrades can still
 # export an archive with its original solver and NPZ-writing code.
-_REPLAY_MODULES = ("__init__", "csi_runs", "models", "scene_build", "solver", "foliage",
+_REPLAY_MODULES = ("__init__", "archive_fs", "csi_runs", "models", "scene_build", "solver", "foliage",
                    "handover", "solver_runtime", "runtime_env")
 _REPLAY_REQUIREMENTS = ("sionna-rt", "mitsuba", "drjit", "numpy", "pydantic", "trimesh", "shapely")
 
 
-def _write_replay_files(directory: Path, scene_directory: Path, req: CsiRunRequest,
+def _write_replay_files(directory: Directory, scene_directory: Path, req: CsiRunRequest,
                         resolved: _ResolvedInputs, manifest: dict) -> None:
-    shutil.copyfile(scene_directory / "scene.xml", directory / "scene.xml")
-    shutil.copytree(scene_directory / "meshes", directory / "meshes")
+    # Inventory only solver-produced files, never sweep unrelated staging entries into a bundle.
+    files = ["csi.npz", "scene.xml", "request.json", "replay_csi.py", "requirements.txt", "README.md"]
+    (directory / "scene.xml").write_bytes((scene_directory / "scene.xml").read_bytes())
+    meshes = directory.child("meshes", exclusive=True)
+    for mesh in sorted((scene_directory / "meshes").iterdir()):
+        with mesh.open("rb") as source, (meshes / mesh.name).open("xb") as sink:
+            shutil.copyfileobj(source, sink)
+        files.append("meshes/" + mesh.name)
     _write_json(directory / "request.json", {
         **req.model_dump(mode="json"),
         "resolved": asdict(resolved),
     })
-    modules = directory / "backend"
-    modules.mkdir()
+    modules = directory.child("backend", exclusive=True)
     sources = Path(__file__).resolve().parent
     for module in _REPLAY_MODULES:
-        shutil.copyfile(sources / f"{module}.py", modules / f"{module}.py")
-    shutil.copyfile(sources / "csi_replay.py", directory / "replay_csi.py")
+        (modules / f"{module}.py").write_bytes((sources / f"{module}.py").read_bytes())
+        files.append(f"backend/{module}.py")
+    (directory / "replay_csi.py").write_bytes((sources / "csi_replay.py").read_bytes())
     dependencies = [f"{name}=={version}" for name in _REPLAY_REQUIREMENTS if (version := package_version(name))]
     (directory / "requirements.txt").write_text("\n".join(dependencies) + "\n", encoding="utf-8")
     (directory / "README.md").write_text(
@@ -374,7 +447,8 @@ def _write_replay_files(directory: Path, scene_directory: Path, req: CsiRunReque
         f"The original run used Python {manifest['solverRuntime']['pythonVersion']} and "
         f"`{manifest['solverRuntime']['variant']}`.\n"
         "For an offline installation, stage compatible wheels and native LLVM or GPU drivers in advance.\n\n"
-        "From this extracted directory, run `python replay_csi.py` to generate `csi-replay.npz`.\n"
+        "Only replay trusted inputs. Checksums do not authenticate code. Use a trusted Studio checkout\n"
+        "and run `python -I -B /trusted/backend/csi_replay.py /absolute/extracted`. Never run untrusted bundled code.\n"
         "The script tries the original variant first and then other available backends.\n"
         "To select a backend explicitly, set `SRTS_MITSUBA_VARIANT` to "
         "`llvm_ad_mono_polarized`, `metal_ad_mono_polarized` or `cuda_ad_mono_polarized`.\n\n"
@@ -382,16 +456,49 @@ def _write_replay_files(directory: Path, scene_directory: Path, req: CsiRunReque
         "by delay and corresponding complex coefficients, since path order can vary.\n",
         encoding="utf-8",
     )
-    manifest["files"] = {
-        file.relative_to(directory).as_posix(): _sha256(file)
-        for file in sorted(directory.rglob("*")) if file.is_file()
+    manifest["files"] = {name: _sha256(directory.member(name)) for name in sorted(files)}
+
+
+def trajectory_context(request: dict) -> dict:
+    """The run's comparison inputs, including those from pre-diagnostics archives."""
+    return {
+        "anchor": request.get("anchor"), "maxDepth": request["maxDepth"], "options": request["options"],
+        "rxArray": request["rxs"][0]["antennaArraySize"], "combineMode": request["combineMode"],
     }
 
 
-def solve_csi_run(req: CsiRunRequest, *, staging_parent: Path | None = None,
-                  checkpoint: _CsiCheckpoint | None = None) -> CsiRun:
-    """Use one PathSolver result to build all inspection and export data."""
-    started = time.perf_counter()
+def handover_rows(summary: dict) -> list[list[TxLinkMetrics]]:
+    """Validate measurements and restore the AP order before any A3 replay."""
+    ids = summary.get("txIds") or []
+    times = summary.get("timeSeconds") or []
+    steps = summary.get("steps") or []
+    if (summary.get("mode") != "trajectory" or len(ids) < 2 or len(set(ids)) != len(ids)
+            or len(times) < 2 or len(times) != len(steps)):
+        raise ValueError("A3 replay requires a complete multi-AP trajectory")
+    if (not all(isinstance(t, (float, int)) and math.isfinite(t) for t in times)
+            or times[0] != 0 or any(b <= a for a, b in zip(times, times[1:]))):
+        raise ValueError("Invalid trajectory sample times")
+    rows = []
+    for index, raw in enumerate(steps):
+        step = MobilityStep.model_validate(raw)
+        links = {link.txId: link for link in step.perTx}
+        if (step.index != index or len(step.perTx) != len(ids) or links.keys() != set(ids)
+                or any(link.numPaths < 0 or not math.isfinite(link.receivedPowerDbm) for link in step.perTx)):
+            raise ValueError(f"Invalid per-AP measurements at sample {index}")
+        rows.append([links[ident] for ident in ids])
+    return rows
+
+
+def replay_handover(summary: dict, config: HandoverConfig) -> HandoverAnalysis:
+    """Reassess a recorded trajectory from its small per-AP summary only."""
+    rows = handover_rows(summary)
+    times = summary["timeSeconds"]
+    durations = [0.0, *(b - a for a, b in zip(times, times[1:]))]
+    return analyze_handover(rows, durations, config)
+
+
+def resolve_inputs(req: CsiRunRequest) -> _ResolvedInputs:
+    """Pure resolution shared by tracing, receipt recovery and offline replay."""
     moving = req.mode == "trajectory"
     times = list(req.timeSeconds) if moving else [0.0]
     speed_ms = req.speedKmh / 3.6
@@ -419,23 +526,35 @@ def solve_csi_run(req: CsiRunRequest, *, staging_parent: Path | None = None,
     else:
         rx_positions = _device_positions(req.rxs, req.buildings)
         velocities = [[0.0, 0.0, 0.0] for _ in rx_positions]
-    scene = build_scene(req.buildings, req.freqGhz, req.materials)
     tx_specs = _resolve_tx_specs(req.txs, req.buildings)
-    resolved = _ResolvedInputs(tx_specs, rx_positions, velocities, foliage_crowns(req.buildings), times)
+    return _ResolvedInputs(tx_specs, rx_positions, velocities, foliage_crowns(req.buildings), times)
 
-    directory = TemporaryDirectory(prefix=".stage-" if staging_parent else "srts_csi_", dir=staging_parent)
+
+def solve_csi_run(req: CsiRunRequest, *, staging_parent: Directory | Path | None = None,
+                  checkpoint: _CsiCheckpoint | None = None, refinement: dict | None = None) -> CsiRun:
+    """Use one PathSolver result to build all inspection and export data."""
+    started = time.perf_counter()
+    moving = req.mode == "trajectory"
+    resolved = resolve_inputs(req)
+    times, tx_specs = resolved.time_seconds, resolved.tx_specs
+    rx_positions, velocities = resolved.rx_positions, resolved.rx_velocities
+    scene = build_scene(req.buildings, req.freqGhz, req.materials)
+
+    if isinstance(staging_parent, Path):
+        staging_parent = Directory.open(staging_parent)
+    directory = Stage(staging_parent) if staging_parent else TemporaryDirectory(prefix="srts_csi_")
     try:
         run_id = uuid4().hex
         tx_ids = [tx.id for tx in req.txs]
         rx_ids = [rx.id for rx in req.rxs]
         tx_positions = [spec.pos for spec in tx_specs]
-        folder = Path(directory.name)
+        folder = directory.storage if isinstance(directory, Stage) else Directory.open(Path(directory.name).resolve())
         paths, shape, frequencies, curve_frequencies, curves_db, path_count, output_bytes = (
             _calculate_csi(folder, req, scene, resolved, checkpoint=checkpoint)
         )
         if checkpoint is not None:
             checkpoint("processing")
-        traced_links = _summarize_batched(paths, tx_specs, rx_positions, shape[4])
+        traced_links = _summarize_batched(paths, tx_specs, rx_positions, shape[4], scene=scene)
         links = [[_Link(rays[:MAX_PATHS], _channel_metrics(rays)) for rays, _ in row] for row in traced_links]
         scene_record = inspect_scene(req.buildings, req.freqGhz, req.materials, include_meshes=False)
         summary = {
@@ -458,11 +577,15 @@ def solve_csi_run(req: CsiRunRequest, *, staging_parent: Path | None = None,
         if req.projectId is not None:
             summary["projectId"] = str(req.projectId)
         if moving:
+            if refinement is not None:
+                summary["refinement"] = refinement
             steps = [_mobility_step(i, pos, tx_specs, row, req.combineMode)
                      for i, (pos, row) in enumerate(zip(rx_positions, traced_links))]
-            summary["handover"] = _handover_analysis(req, steps, tx_specs, rx_positions, speed_ms,
-                                                     time_seconds=times)
+            summary["trajectoryContext"] = trajectory_context(req.model_dump(
+                mode="json", include={"anchor", "maxDepth", "options", "rxs", "combineMode"},
+            ))
             summary["steps"] = [step.model_copy(update={"paths": []}) for step in steps]
+            summary["handover"] = replay_handover(summary, req.handover) if len(tx_ids) > 1 else None
             summary["execution"] = {
                 "strategy": "single_batched_dispatch", "batchedResultUsed": True,
                 "transmitterCount": len(tx_ids), "waypointCount": len(times),
@@ -471,7 +594,7 @@ def solve_csi_run(req: CsiRunRequest, *, staging_parent: Path | None = None,
                 "solveTimeMs": (time.perf_counter() - started) * 1000.0,
             }
         manifest = {key: value for key, value in summary.items()
-                    if key not in {"links", "handover", "steps", "execution"}}
+                    if key not in {"links", "handover", "steps", "execution", "trajectoryContext"}}
         manifest.update({
             "schemaVersion": 2,
             "seed": req.options.pathSeed,
@@ -501,6 +624,8 @@ def solve_csi_run(req: CsiRunRequest, *, staging_parent: Path | None = None,
             checkpoint("saving")
         scene_directory = build_scene_dir(req.buildings, req.freqGhz, req.materials)
         _write_replay_files(folder, scene_directory, req, resolved, manifest)
+        # Local preview files are indexed separately, outside the portable replay bundle.
+        _write_additional_paths(folder, traced_links, checkpoint)
         return CsiRun(directory, summary, manifest, links, curve_frequencies, curves_db)
     except Exception:
         directory.cleanup()

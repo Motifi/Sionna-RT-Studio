@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -14,7 +15,8 @@ import numpy as np
 
 from backend.csi_replay import _verify_files
 from backend.csi_runs import CsiRunRequest, _sha256, _trace_batched, solve_csi_run
-from backend.csi_store import CsiRunStore
+from backend.csi_store import CsiRefinementRequest, CsiRunStore
+from backend.models import HandoverConfig
 
 
 def _point(x, y, z=0):
@@ -40,6 +42,181 @@ class TestReplayIntegrity(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("SRTS_TEST_RT"), "requires an initialized Mitsuba runtime")
 class TestOfflineCsiReplay(unittest.TestCase):
+    def test_static_display_model_independent_of_physical_request_and_channel(self):
+        from backend import main
+        from backend.csi_store import CsiCaptureRequest
+        from backend.tests.test_csi_appearance import visual_data
+
+        project = uuid4()
+        config = dict(
+            projectId=project, mode="static", freqGhz=3.5, numSubcarriers=8, maxDepth=0,
+            txs=[_device("ap", -5)], rxs=[_device("ue", 5)],
+            buildings=[{"id": "street", "category": "infrastructure", "rfRole": "visual",
+                        "height": 0, "enuPoints": [_point(0, 0)]}],
+            options={"txPattern": "iso", "pathSamplesPerSource": 10000},
+        )
+        visual = visual_data()
+        with TemporaryDirectory() as tmp, patch.object(main, "_csi_store", CsiRunStore(Path(tmp))):
+            records = []
+            for model, mode in ((None, "geometry"), (visual, "model"), ({**visual, "glb": "broken"}, "unavailable")):
+                run = main.api_csi_run(CsiCaptureRequest(**config, sceneVisual=model))
+                record = main._csi_store.get(project, run["runId"])
+                snapshot = record.detail()["snapshot"]
+                self.assertEqual(snapshot["appearance"], mode)
+                self.assertEqual(snapshot.get("visual"), visual if mode == "model" else None)
+                records.append(record)
+            self.assertEqual(len({r.summary["sceneId"] for r in records}), 1)
+            self.assertEqual(len({_sha256(r.directory / "request.json") for r in records}), 1)
+            with np.load(records[0].directory / "csi.npz") as original:
+                self.assertTrue(original["valid_paths"].any())
+                for record in records[1:]:
+                    with np.load(record.directory / "csi.npz") as other:
+                        self.assertEqual(original.files, other.files)
+                        for key in original.files:
+                            np.testing.assert_array_equal(original[key], other[key], err_msg=key)
+
+    def test_queued_refinement_retraces_once_and_keeps_parent_bytes(self):
+        from fastapi import HTTPException
+        from backend import main
+        from backend.csi_store import CsiCaptureRequest
+        from backend.csi_appearance import VISUAL_FILE
+        from backend.tests.test_csi_appearance import visual_data
+
+        project_id = uuid4()
+        visual = visual_data()
+        req = CsiCaptureRequest(
+            projectId=project_id, mode="trajectory", freqGhz=3.5, numSubcarriers=8,
+            txs=[_device("ap1", -5), _device("ap2", 5)], rxs=[_device("ue", -4)],
+            buildings=[{"id": "street", "category": "infrastructure", "rfRole": "visual",
+                        "height": 0, "enuPoints": [_point(0, 0)]}], sceneVisual=visual,
+            maxDepth=0, options={"txPattern": "iso", "pathSamplesPerSource": 10000},
+            waypoints=[_point(x, 1) for x in [-4, 3, 4]], timeSeconds=[0, 0.05, 0.10],
+        )
+        with TemporaryDirectory() as tmp, patch.object(main, "_csi_store", CsiRunStore(Path(tmp))):
+            original = main.api_csi_run(req)
+            ident = original["runId"]
+            plan = CsiRefinementRequest(projectId=project_id, parentRunId=ident, centerSampleIndex=1,
+                                        targetIntervalMs=25, sourceTimes=[.05, .075, .1])
+            files = {p: _sha256(p) for p in Path(tmp).rglob("*") if p.is_file()}
+            with self.assertRaises(HTTPException) as missing:
+                main.api_start_csi_refinement(plan.model_copy(update={"projectId": uuid4()}))
+            self.assertEqual(missing.exception.status_code, 404)
+            job_id = uuid4()
+            with patch("backend.csi_runs._trace_batched", wraps=_trace_batched) as trace:
+                for _ in range(2):
+                    response = main.api_start_csi_refinement(plan, job_id)
+                    self.assertEqual(json.loads(response.body)["jobId"], str(job_id))
+                deadline = time.monotonic() + 90
+                while time.monotonic() < deadline:
+                    job = main._simulation_jobs.get(str(job_id))
+                    if job["status"] in ("succeeded", "failed", "cancelled"):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(job["status"], "succeeded", job.get("error"))
+                trace.assert_called_once()
+            self.assertEqual(files, {p: _sha256(p) for p in files})
+            run = job["result"]
+            self.assertNotEqual(run["runId"], ident)
+            self.assertEqual(original["handover"].servingTxIds, ["ap1"] * 3)
+            self.assertEqual(run["handover"].servingTxIds, ["ap2"] * 3)
+            store = CsiRunStore(Path(tmp))
+            child = store.get(project_id, run["runId"])
+            self.assertEqual(len(store.list(project_id)), 2)
+            self.assertEqual(store.list(project_id)[0]["refinement"]["parentRunId"], ident)
+            self.assertEqual(child.summary["refinement"]["localCenterIndex"], 0)
+            for stored in [store.get(project_id, ident), child]:
+                view = stored.detail()
+                self.assertEqual(view["snapshot"]["appearance"], "model")
+                self.assertEqual(view["snapshot"]["visual"], visual)
+                self.assertIn(VISUAL_FILE, stored.index["files"])
+                self.assertNotIn("sceneVisual", json.loads((stored.directory / "request.json").read_bytes()))
+                portable = Path(tmp) / (stored.summary["runId"] + ".zip")
+                stored.write_export(portable, None)
+                with zipfile.ZipFile(portable) as archive:
+                    self.assertNotIn(VISUAL_FILE, archive.namelist())
+                    self.assertNotIn("sceneVisual", json.loads(archive.read("manifest.json"))["settings"])
+            self.assertEqual(_sha256(child.directory / VISUAL_FILE),
+                             _sha256(store.get(project_id, ident).directory / VISUAL_FILE))
+            self.assertEqual(json.loads((child.directory / "manifest.json").read_bytes())["refinement"],
+                             child.summary["refinement"])
+            with np.load(child.directory / "csi.npz") as data:
+                np.testing.assert_allclose(data["time_seconds"], [0, .025, .05])
+                np.testing.assert_allclose(data["rx_positions"][:, 0, 0], [3, 3.5, 4])
+                np.testing.assert_allclose(data["rx_velocities"][:, 0, 0], [20, 20, 20])
+                self.assertEqual(data["h_freq"].shape, (3, 1, 1, 2, 1, 8))
+
+            def digests():
+                return {p: _sha256(p) for p in Path(tmp).rglob("*") if p.is_file()}
+
+            before = digests()
+            with patch("backend.csi_runs._trace_batched", side_effect=AssertionError("unexpected trace")), \
+                    patch("backend.csi_store.ArchivedCsiRun.detail", side_effect=AssertionError("loaded GLB")):
+                result = main.api_csi_handover_window(project_id, run["runId"], HandoverConfig())
+            self.assertEqual(digests(), before)
+            self.assertEqual(result["parentRunId"], ident)
+            self.assertEqual(result["full"]["firstTxId"], "ap1")
+            self.assertEqual(result["local"]["firstTxId"], "ap2")
+            self.assertEqual(len(result["shared"]), 2)
+            for scope, key, status in ((uuid4(), run["runId"], 404), (project_id, ident, 400)):
+                with self.assertRaises(HTTPException) as bad:
+                    main.api_csi_handover_window(scope, key, HandoverConfig())
+                self.assertEqual(bad.exception.status_code, status)
+            # A comparison cannot trust a modified parent. The child remains readable.
+            (store.get(project_id, ident).directory / "summary.json").write_text("{}")
+            with self.assertRaises(HTTPException) as corrupt:
+                main.api_csi_handover_window(project_id, run["runId"], HandoverConfig())
+            self.assertEqual(corrupt.exception.status_code, 409)
+            self.assertEqual(child.summary["runId"], run["runId"])
+
+    def test_preview_sidecar_is_local_only_in_new_replay_bundles(self):
+        from backend import main
+
+        req = CsiRunRequest(mode="static", freqGhz=3.5, numSubcarriers=8, txs=[_device("ap", -5)],
+                            rxs=[_device("ue", 5)], buildings=[], maxDepth=0)
+        with TemporaryDirectory() as tmp, patch("backend.csi_runs.MAX_PATHS", 0):
+            run = solve_csi_run(req)
+            self.addCleanup(run.directory.cleanup)
+            self.assertTrue((Path(run.directory.name) / "extra-paths.zip").is_file())
+            dest = Path(tmp) / "replay.zip"
+            run.write_export(dest, None)
+            with zipfile.ZipFile(dest) as bundle:
+                self.assertNotIn("extra-paths.zip", bundle.namelist())
+                self.assertNotIn("extra-paths.zip", json.loads(bundle.read("manifest.json"))["files"])
+
+    def test_a3_replay_uses_scoped_measurements_without_retracing_or_writing(self):
+        from fastapi import HTTPException
+        from backend import main
+
+        project_id = uuid4()
+        config = dict(
+            mode="trajectory", output="cir", txs=[_device("ap1", -5), _device("ap2", 5)],
+            rxs=[_device("ue", -4)], buildings=[], freqGhz=3.5, maxDepth=0, numSubcarriers=8,
+            options={"txPattern": "iso", "pathSamplesPerSource": 10000},
+            waypoints=[_point(x, 1) for x in [-4, 3, 4]], timeSeconds=[0, 0.05, 0.10],
+        )
+        with TemporaryDirectory() as tmp, patch.object(main, "_csi_store", CsiRunStore(Path(tmp))):
+            for project in [None, project_id]:
+                run = main.api_csi_run(CsiRunRequest(**config, projectId=project))
+                ident = run["runId"]
+                if project is None:
+                    self.addCleanup(main._csi_runs[ident].directory.cleanup)
+                    self.addCleanup(main._csi_runs.pop, ident)
+                self.assertEqual(run["handover"].servingTxIds, ["ap1"] * 3)
+                self.assertEqual(run.get("trajectoryContext", {}).get("maxDepth"), 0)
+                self.assertEqual(run["trajectoryContext"]["options"]["txPattern"], "iso")
+                self.assertEqual(run["trajectoryContext"]["rxArray"], [1, 1])
+                self.assertEqual(run["handover"].associationVersion, 3)
+                files = {p: _sha256(p) for p in Path(tmp).rglob("*") if p.is_file()}
+                with patch("backend.csi_runs._trace_batched", side_effect=AssertionError("retrace")):
+                    fast = main.api_csi_handover(ident, HandoverConfig(timeToTriggerMs=0), project)
+                    self.assertEqual(fast.servingTxIds, ["ap1", "ap2", "ap2"])
+                    self.assertEqual(fast.events[0].timeS, 0.05)
+                    with self.assertRaises(HTTPException) as missing:
+                        main.api_csi_handover(ident, HandoverConfig(), uuid4())
+                    self.assertEqual(missing.exception.status_code, 404)
+                    self.assertEqual(main.api_csi_handover(ident, HandoverConfig(), project), run["handover"])
+                self.assertEqual(files, {p: _sha256(p) for p in Path(tmp).rglob("*") if p.is_file()})
+
     def test_csi_export_velocity_matches_sample_times_and_terrain_positions(self):
         from backend import main  # Initializes the selected real solver.
 
@@ -135,7 +312,8 @@ class TestOfflineCsiReplay(unittest.TestCase):
         original = extraction / "csi.npz"
         self.assertEqual(_sha256(original), manifest["files"]["csi.npz"])
         result = subprocess.run(
-            [sys.executable, "replay_csi.py"], cwd=extraction,
+            [sys.executable, "-I", "-B", str(Path(__file__).resolve().parents[1] / "csi_replay.py"),
+             str(extraction)], cwd=extraction,
             env={**os.environ, "SRTS_MITSUBA_VARIANT": variant},
             capture_output=True, text=True, timeout=180,
         )

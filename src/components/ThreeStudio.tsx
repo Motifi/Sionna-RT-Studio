@@ -7,7 +7,10 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import type { SceneObjectReport, SolverMesh } from '../api';
+import { Line2 } from 'three/examples/jsm/lines/Line2.js';
+import { LineGeometry } from 'three/examples/jsm/lines/LineGeometry.js';
+import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
+import type { CsiAppearance, CsiRunMode, SceneObjectReport, SolverMesh } from '../api';
 import type { SceneEditor } from '../sceneEditor';
 import type { SceneVisual, SolverRoof, TrajectoryPoint, WaypointFrame } from '../types';
 import { BuildingFootprint, GeoAnchor, Transmitter, Receiver, PropagationPath, ENUVector, PlacementMode } from '../types';
@@ -17,6 +20,10 @@ import { RadioMapGrid } from '../types';
 import type { ColormapName } from '../lib/colormaps';
 import { coverageCellValue, coverageDisplayRange, setCoverageColor } from '../lib/coverageDisplay';
 import { createAccessPointModel, createReceiverModel } from '../lib/deviceGeometry';
+import { createDeviceLabelLayout } from '../lib/deviceLabels';
+import { drawTrajectoryMarkers } from '../lib/trajectoryMarkers';
+import { pickTrajectorySample } from '../lib/trajectoryPlayback';
+import type { TrajectoryPlayback } from '../lib/useTrajectoryPlayback';
 import { generatedBuildingMaterial } from '../lib/generatedBuildingMaterials';
 import { findHorizontalSurface, isFloorSurface } from '../lib/sceneGeometry';
 import { sceneObjectName } from '../lib/sceneLabels';
@@ -66,7 +73,9 @@ function buildingColor(id: string): number {
 }
 
 // A camera-facing text label (e.g. "Tx 1") rendered as a sprite, for the 3D scene.
-function makeLabelSprite(text: string, borderColor: string): THREE.Sprite {
+function makeLabelSprite(name: string, borderColor: string) {
+  const chars = Array.from(name);
+  const text = chars.length > 23 ? chars.slice(0, 22).join('') + '…' : name;
   const fontSize = 48;
   const pad = 18;
   const measure = document.createElement('canvas').getContext('2d')!;
@@ -89,12 +98,10 @@ function makeLabelSprite(text: string, borderColor: string): THREE.Sprite {
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.minFilter = THREE.LinearFilter;
-  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false });
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false, sizeAttenuation: false });
   const sprite = new THREE.Sprite(mat);
-  const worldH = 7; // label height in world units
-  sprite.scale.set((worldH * canvas.width) / canvas.height, worldH, 1);
   sprite.renderOrder = 20;
-  return sprite;
+  return { sprite, aspect: canvas.width / canvas.height };
 }
 
 // Map-style street text painted into the road plane. It is deliberately not a
@@ -163,12 +170,39 @@ const WALK_KEYS = new Set([
   'KeyQ', 'KeyE', 'ShiftLeft', 'ShiftRight',
 ]);
 
+interface ArchiveInfo {
+  kind: 'local' | CsiRunMode;
+  appearance: CsiAppearance;
+}
+
+type ModelState = 'geometry' | 'loading' | 'ready' | 'incomplete';
+
+function ArchiveStatus({ archive, model }: { archive: ArchiveInfo; model: ModelState }) {
+  const { t } = useI18n();
+  const kind = archive.kind === 'local' ? t('Local archive', '局部归档')
+    : archive.kind === 'trajectory' ? t('Full route archive', '全程归档') : t('Static archive', '静态归档');
+  const fallback = model === 'incomplete' || (model === 'geometry' && archive.appearance !== 'geometry');
+  const label = model === 'ready' ? t('Detailed model', '详细外观')
+    : model === 'loading' ? t('Loading model…', '正在加载详细外观…')
+      : model === 'incomplete' ? t('Model incomplete · available geometry shown', '外观加载不完整，显示可用几何')
+        : archive.appearance === 'legacy' ? t('Older run · no model saved, simplified view', '旧记录未保存详细外观，显示简化几何')
+          : archive.appearance === 'geometry' ? t('Basic geometry', '基础几何')
+            : t('Model unavailable · simplified view', '外观文件不可用，显示简化几何');
+  return (
+    <p id="csi-archive-state" role="status" className={cn('rounded-md border px-2.5 py-1.5 text-[11px]',
+      fallback ? 'border-amber-300 bg-amber-50 text-amber-900' : 'border-[var(--line)] bg-white/95 text-slate-700')}>
+      <strong>{kind}</strong> · {label}
+    </p>
+  );
+}
+
 interface ThreeStudioProps {
   sceneEditor?: SceneEditor;
   onSelectSceneObject?: (id: string | null) => void;
   focusObject?: { id: string };
   sceneName?: string;
   sceneVisual?: SceneVisual;
+  archive?: ArchiveInfo;
   sceneFloor?: string;
   solverCheck?: boolean;
   physicalMeshes?: SolverMesh[];
@@ -203,6 +237,8 @@ interface ThreeStudioProps {
   mobilityRxPosition: ENUVector | null;
   mobilityRxHeading: number;
   trajectoryPoints: TrajectoryPoint[];
+  playback?: TrajectoryPlayback;
+  isolatedRay?: PropagationPath | null;
   waypointFrame?: WaypointFrame;
   setTrajectoryPoints: (points: TrajectoryPoint[], frame?: WaypointFrame) => void;
 }
@@ -243,6 +279,7 @@ export function ThreeStudio({
   focusObject,
   sceneName,
   sceneVisual,
+  archive,
   sceneFloor,
   solverCheck,
   physicalMeshes,
@@ -277,6 +314,8 @@ export function ThreeStudio({
   mobilityRxPosition,
   mobilityRxHeading,
   trajectoryPoints,
+  playback,
+  isolatedRay,
   waypointFrame,
   setTrajectoryPoints
 }: ThreeStudioProps) {
@@ -286,7 +325,10 @@ export function ThreeStudio({
   const captureScreenshotRef = useRef<(() => void) | null>(null);
 
   const [canvasState, setCanvasState] = useState<'initializing' | 'active' | 'unavailable'>('initializing');
-  const [sceneVisualStatus, setSceneVisualStatus] = useState<'idle' | 'loading' | 'incomplete'>('idle');
+  const [loaded, setLoaded] = useState<{ visual: SceneVisual; incomplete: boolean; count: number }>();
+  const currentModel = loaded?.visual === sceneVisual ? loaded : undefined;
+  const sceneVisualStatus: ModelState = !sceneVisual ? 'geometry' : !currentModel ? 'loading'
+    : currentModel.incomplete ? 'incomplete' : 'ready';
   const [fps, setFps] = useState<number>(0);
   const [screenshotStatus, setScreenshotStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [performanceMode, setPerformanceMode] = useState<'high' | 'eco'>('high');
@@ -308,6 +350,8 @@ export function ThreeStudio({
   }, [canNavigateScene]);
 
   const [hoveredCoordinate, setHoveredCoordinate] = useState<ENUVector | null>(null);
+  const [hoveredSample, setHoveredSample] = useState<number | null>(null);
+  useEffect(() => { setHoveredSample(null); }, [playback?.trace]);
   const drawingTrajectory = editing && deploymentSelection === 'rx' && pathDrawingMode && placementMode === 'none';
   const floors = useMemo(() => buildings.filter(isFloorSurface), [buildings]);
   const activePlacementFloor = editing ? floors.find(object => object.id === placementFloorId) : undefined;
@@ -361,6 +405,8 @@ export function ThreeStudio({
     mobilityRxPosition,
     mobilityRxHeading,
     trajectoryPoints,
+    playback,
+    isolatedRay,
     waypointFrame,
     setTrajectoryPoints,
     onPlaceDevice,
@@ -400,6 +446,8 @@ export function ThreeStudio({
       mobilityRxPosition,
       mobilityRxHeading,
       trajectoryPoints,
+      playback,
+      isolatedRay,
       waypointFrame,
       setTrajectoryPoints,
       onPlaceDevice,
@@ -409,7 +457,7 @@ export function ThreeStudio({
       visible,
       t,
     };
-  }, [sceneEditor, sceneName, sceneVisual, sceneFloor, solverCheck, physicalMeshes, solverObjects, solverRoofs, onSelectSceneObject, focusObject, buildings, anchor, tx, rx, txs, rxs, paths, matrixPaths, showRaysOnHeatmap, radioMap, rmColormap, rmAutoRange, rmVmin, rmVmax, placementMode, activePlacementFloor, floorOffset, activeMode, cameraMode, sceneNavigation, performanceMode, showOutlines, drawingTrajectory, mobilityRxPosition, mobilityRxHeading, trajectoryPoints, waypointFrame, setTrajectoryPoints, onPlaceDevice, onSelectDevice, editing, showDevices, visible, t]);
+  }, [sceneEditor, sceneName, sceneVisual, sceneFloor, solverCheck, physicalMeshes, solverObjects, solverRoofs, onSelectSceneObject, focusObject, buildings, anchor, tx, rx, txs, rxs, paths, isolatedRay, matrixPaths, showRaysOnHeatmap, radioMap, rmColormap, rmAutoRange, rmVmin, rmVmax, placementMode, activePlacementFloor, floorOffset, activeMode, cameraMode, sceneNavigation, performanceMode, showOutlines, drawingTrajectory, mobilityRxPosition, mobilityRxHeading, trajectoryPoints, playback, waypointFrame, setTrajectoryPoints, onPlaceDevice, onSelectDevice, editing, showDevices, visible, t]);
 
   useEffect(() => {
     if (!containerRef.current || !canvasRef.current) return;
@@ -547,7 +595,7 @@ export function ThreeStudio({
       const generation = ++visualLoadGeneration;
       loadedVisual?.dispose();
       loadedVisual = undefined;
-      setSceneVisualStatus(visual ? 'loading' : 'idle');
+      setLoaded(undefined);
       if (!visual) return;
 
       const isCurrent = () => generation === visualLoadGeneration && stateRef.current.sceneVisual === visual;
@@ -559,9 +607,9 @@ export function ThreeStudio({
         loadedVisual = asset;
         scene.add(asset.root);
         rebuildBuildings3D();
-        setSceneVisualStatus(asset.incomplete ? 'incomplete' : 'idle');
+        setLoaded({ visual, incomplete: asset.incomplete, count: asset.bindings.size });
       }, () => {
-        if (isCurrent()) setSceneVisualStatus('incomplete');
+        if (isCurrent()) setLoaded({ visual, incomplete: true, count: 0 });
       });
     }
 
@@ -1006,6 +1054,7 @@ export function ThreeStudio({
     }
 
     let activeReceiverModel: THREE.Group | null = null;
+    const deviceLabels = createDeviceLabelLayout();
     const deployedAccessPointPosition = new THREE.Vector3();
     const deployedReceiverPosition = new THREE.Vector3();
 
@@ -1013,11 +1062,14 @@ export function ThreeStudio({
       if (!activeReceiverModel) return;
       const current = stateRef.current;
       const position = current.mobilityRxPosition;
-      activeReceiverModel.position.copy(position ? enuToThree(position) : deployedReceiverPosition);
+      const next = position ? enuToThree(position) : deployedReceiverPosition;
+      if (!activeReceiverModel.position.equals(next)) deviceLabels.invalidate();
+      activeReceiverModel.position.copy(next);
       activeReceiverModel.rotation.y = position ? current.mobilityRxHeading : 0;
     }
 
     function drawNodes3D() {
+      deviceLabels.clear();
       clearGroup(transmitterGroup);
       clearGroup(receiverGroup);
       activeReceiverModel = null;
@@ -1034,9 +1086,9 @@ export function ThreeStudio({
 
       const placeModel = (model: THREE.Group, device: Transmitter | Receiver, kind: 'tx' | 'rx', top: number) => {
         model.position.copy(enuToThree({ ...device.enu, z: top }));
-        const label = makeLabelSprite(device.name, kind === 'tx' ? '#d9aaa2' : '#a9c2c9');
-        label.position.y = kind === 'tx' ? 8 : 6;
-        model.add(label);
+        const { sprite, aspect } = makeLabelSprite(device.name, kind === 'tx' ? '#d9aaa2' : '#a9c2c9');
+        model.add(sprite);
+        deviceLabels.add(sprite, device.id === current[kind].id, aspect);
         model.traverse(part => {
           part.userData.deviceId = device.id;
           part.userData.deviceKind = kind;
@@ -1080,6 +1132,19 @@ export function ThreeStudio({
         current.activeMode === 'playback' ||
         (current.activeMode === 'heatmap' && current.showRaysOnHeatmap);
       if (!allowRays) return;
+
+      if (current.isolatedRay) {
+        const points = current.isolatedRay.points;
+        if (points?.length >= 2) {
+          const geometry = new LineGeometry().setPositions(points.flatMap(p => [p.x, p.z, -p.y]));
+          const line = new Line2(geometry, new LineMaterial({
+            color: 0xff6a19, linewidth: 3, transparent: true, depthTest: false, depthWrite: false, toneMapped: false,
+          }));
+          line.renderOrder = 19;
+          pathsGroup.add(line);
+        }
+        return;
+      }
 
       // Playback must show the active per-step mobility rays. Matrix mode still
       // draws every Tx/Rx pair in link/heatmap overlays.
@@ -1170,8 +1235,10 @@ export function ThreeStudio({
     }
 
 
+    let sampleCursor: THREE.Points | null = null;
     function drawTrajectory3D() {
       clearGroup(trajectoryGroup);
+      sampleCursor = null;
 
       const current = stateRef.current;
       if (current.trajectoryPoints.length === 0) return;
@@ -1187,10 +1254,14 @@ export function ThreeStudio({
       }
       if (segments.length) {
         const geom = new THREE.BufferGeometry().setFromPoints(segments);
-        const mat = new THREE.LineBasicMaterial({ color: 0x10b981, transparent: true, opacity: 0.95 });
+        const mat = new THREE.LineBasicMaterial({ color: current.playback ? 0x36454f : 0x10b981, transparent: true, opacity: 0.95 });
         trajectoryGroup.add(new THREE.LineSegments(geom, mat));
       }
 
+      if (current.playback) {
+        sampleCursor = drawTrajectoryMarkers(trajectoryGroup, current.playback.markers);
+        return;
+      }
       pts.forEach((pt, idx) => {
         if (!pt) return;
         const color = idx === 0 ? 0x10b981 : idx === pts.length - 1 ? 0xf27d26 : 0xe2e8f0;
@@ -1319,11 +1390,22 @@ export function ThreeStudio({
       press = e.button === 0 ? { x: e.clientX, y: e.clientY, dragged: false } : null;
     }
 
+    function sampleUnderPointer(e: MouseEvent, view: TrajectoryPlayback) {
+      const rect = renderer.domElement.getBoundingClientRect();
+      return pickTrajectorySample(view.markers, camera, rect.width, rect.height,
+        e.clientX - rect.left, e.clientY - rect.top, view.sampleIndex);
+    }
+
     function handleContainerClick(e: MouseEvent) {
       const dragged = press && (press.dragged || Math.hypot(e.clientX - press.x, e.clientY - press.y) > 5);
       press = null;
       if (e.button !== 0 || dragged) return;
       const current = stateRef.current;
+      if (current.playback) {
+        const index = sampleUnderPointer(e, current.playback);
+        if (index !== null) current.playback.seek(index);
+        return;
+      }
       if (!current.sceneEditor && !current.editing) return;
       if (current.sceneNavigation === 'pan' || walkView) return;
 
@@ -1359,7 +1441,7 @@ export function ThreeStudio({
 
       if (current.placementMode === 'none' && !current.drawingTrajectory) {
         const hit = raycaster.intersectObjects([transmitterGroup, receiverGroup], true)
-          .find(({ object }) => typeof object.userData.deviceId === 'string');
+          .find(({ object }) => object.visible && typeof object.userData.deviceId === 'string');
         if (hit) {
           const { deviceId, deviceKind } = hit.object.userData;
           current.onSelectDevice(deviceKind, deviceId);
@@ -1419,6 +1501,10 @@ export function ThreeStudio({
         return;
       }
       if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 5) press.dragged = true;
+      if (stateRef.current.playback) {
+        setHoveredSample(press?.dragged ? null : sampleUnderPointer(e, stateRef.current.playback));
+        return;
+      }
       const rect = renderer.domElement.getBoundingClientRect();
       mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
       mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
@@ -1458,6 +1544,7 @@ export function ThreeStudio({
       footprintHover = null;
       updateFootprintPreview();
       setHoveredCoordinate(null);
+      setHoveredSample(null);
     };
     renderer.domElement.addEventListener('pointerleave', clearCoordinates);
     renderer.domElement.addEventListener('click', handleContainerClick);
@@ -1512,7 +1599,7 @@ export function ThreeStudio({
       } else if (c.mobilityRxPosition !== p.mobilityRxPosition || c.mobilityRxHeading !== p.mobilityRxHeading) {
         updateReceiverPose();
       }
-      if (first || c.paths !== p.paths || c.matrixPaths !== p.matrixPaths ||
+      if (first || c.paths !== p.paths || c.matrixPaths !== p.matrixPaths || c.isolatedRay !== p.isolatedRay ||
           c.activeMode !== p.activeMode || c.showRaysOnHeatmap !== p.showRaysOnHeatmap) {
         drawRayPaths3D();
       }
@@ -1522,7 +1609,9 @@ export function ThreeStudio({
         drawRadioMap3D();
       }
       if (first || c.rx !== p.rx || c.trajectoryPoints !== p.trajectoryPoints || c.waypointFrame !== p.waypointFrame ||
+          c.playback?.markers !== p.playback?.markers ||
           c.solverRoofs !== p.solverRoofs || c.buildings !== p.buildings) drawTrajectory3D();
+      if (sampleCursor && c.playback) sampleCursor.position.copy(c.playback.markers[c.playback.sampleIndex].point);
 
       prev = { ...c };
       previousWalk = walking;
@@ -1666,6 +1755,7 @@ export function ThreeStudio({
 
       watchAndRedraw();
       updateCamera(deltaSeconds);
+      deviceLabels.update(camera, renderer);
       renderer.render(scene, camera);
     };
 
@@ -1678,6 +1768,7 @@ export function ThreeStudio({
       setScreenshotStatus('saving');
       watchAndRedraw();
       updateCamera();
+      deviceLabels.update(camera, renderer);
       renderer.render(scene, camera);
       renderer.domElement.toBlob((blob) => {
         if (!blob) {
@@ -1708,6 +1799,7 @@ export function ThreeStudio({
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h, false);
+      deviceLabels.invalidate();
     });
     resizeObserver.observe(containerRef.current);
 
@@ -1787,14 +1879,18 @@ export function ThreeStudio({
     </span>
   );
 
+  const hoverPoint = hoveredSample !== null ? playback?.trace?.samples[hoveredSample] : null;
   return (
     <div id="three-studio-frame" className="relative flex h-full min-h-0 w-full flex-col overflow-hidden rounded-lg border border-[var(--line)] bg-[#f4f6f8]">
       <div ref={containerRef} className="relative min-h-0 flex-1">
         <canvas
           ref={canvasRef}
           id="canvas-3d"
+          data-model-state={sceneVisualStatus}
+          data-model-bindings={currentModel?.count ?? 0}
           tabIndex={sceneEditor ? 0 : undefined}
           className={cn('absolute inset-0 block h-full w-full',
+            hoverPoint && 'cursor-pointer',
             (placementHint || drawingTrajectory || (sceneEditor && sceneEditor.tool !== 'select') ||
               (sceneNavigation === 'walk' && walkPhase !== 'active')) && 'cursor-crosshair',
             (sceneNavigation === 'pan' || (sceneNavigation === 'walk' && walkPhase === 'active')) && 'cursor-grab active:cursor-grabbing')}
@@ -1868,6 +1964,9 @@ export function ThreeStudio({
           </div>
         )}
 
+        {archive && !isolatedRay && <div className="pointer-events-none absolute left-2 top-2 z-10 max-w-[calc(100%-105px)]">
+          <ArchiveStatus archive={archive} model={sceneVisualStatus} />
+        </div>}
         <details className="absolute right-2 top-2 z-10">
           <summary className="studio-tool list-none" aria-label={t('Viewport settings', '视图设置')}>
             <Eye aria-hidden="true" className="h-4 w-4" />
@@ -1931,13 +2030,27 @@ export function ThreeStudio({
               WebGL · {canvasState === 'unavailable' ? t('Unavailable', '不可用') : t('Starting', '正在启动')}
             </p>
           )}
-          {sceneVisual && !solverCheck && sceneVisualStatus !== 'idle' && (
+          {archive && isolatedRay && <ArchiveStatus archive={archive} model={sceneVisualStatus} />}
+          {!archive && sceneVisual && !solverCheck && sceneVisualStatus !== 'ready' && (
             <p role="status" className="rounded bg-white/95 px-2 py-1">
               {sceneVisualStatus === 'loading' ? t('Loading 3D scene model…', '正在加载三维场景模型…')
                 : t('Some model geometry is unavailable. Showing available geometry.', '部分模型无法加载，已显示可用的几何。')}
             </p>
           )}
-          {coordinates && <p className="rounded bg-white/90 px-2 py-0.5 text-[var(--text-mid)]">{coordinates}</p>}
+          {playback?.trace && <div id="trajectory-map-legend" className="grid gap-1 rounded-md border border-[var(--line)] bg-white/95 px-2.5 py-2 text-[11px] text-slate-700">
+            <p className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span className="text-[#147862]">● {t('Best AP pass', '最强 AP 达标')} {playback.markers.filter(m => m.status === 'pass').length}</span>
+              <span className="text-[#945400]">◆ {t('Weak', '弱覆盖')} {playback.markers.filter(m => m.status === 'weak').length}</span>
+              <span className="text-[#bc2835]">✕ {t('No path', '无径')} {playback.markers.filter(m => m.status === 'no_path').length}</span>
+              {!!playback.trace.handover?.events.length && <span className="text-[#6a35a3]">◯ {t('Recorded A3', '原 A3 切换')}</span>}
+              <span className="text-[#055bba]">◎ #{playback.sampleIndex + 1}</span>
+            </p>
+            {hoverPoint ? <p id="trajectory-map-hover" className="readout">
+              #{hoverPoint.index + 1} · {hoverPoint.timeS.toFixed(3)} s · {hoverPoint.best
+                ? `${hoverPoint.best.txName} · ${hoverPoint.best.receivedPowerDbm.toFixed(1)} dBm` : t('No path', '无径')}
+            </p> : <p>{t('Click a sample to inspect it. Markers show through walls.', '点击样点查看链路。标记可透过墙体显示。')}</p>}
+          </div>}
+          {!playback && coordinates && <p className="rounded bg-white/90 px-2 py-0.5 text-[var(--text-mid)]">{coordinates}</p>}
         </div>
       </div>
     </div>

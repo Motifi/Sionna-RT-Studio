@@ -7,8 +7,10 @@ Core endpoints (camelCase JSON, matching src/types.ts):
   POST /api/mobility  {txs, rx, buildings, waypoints, ...} -> {steps, execution}
   POST /api/csi-runs  static or trajectory inputs -> immutable CSI run summary
   POST /api/simulation-jobs/{csi|coverage}  -> queued simulation job
+  POST /api/simulation-jobs/csi/refine -> new solve on part of an archived trajectory
   GET/DELETE /api/simulation-jobs/{jobId}  -> job status or cancellation
   GET  /api/csi-runs/{runId}/preview -> cached link paths and frequency response
+  POST /api/csi-runs/{runId}/handover -> A3 trial using recorded per-AP measurements
   POST /api/csi-runs/{runId}/export  -> saved CSI + current fronthaul metadata
   POST /api/cir       link + OFDM grid -> CIR/CFR file
   POST /api/linkkpi   link + OFDM grid -> Shannon-capacity link KPIs
@@ -29,10 +31,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import io
 import json
-import os
-from pathlib import Path
-import platform
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryFile
 import threading
 import time
 import traceback
@@ -40,73 +39,23 @@ from typing import Literal
 from uuid import UUID
 import zipfile
 
-# Homebrew LLVM is keg-only. Configure Dr.Jit before importing Mitsuba so
-# direct uvicorn launches work as reliably as setup.sh/run.sh on macOS.
-from .runtime_env import configure_drjit_llvm_path
-
-configure_drjit_llvm_path()
-
-import mitsuba as mi
 import numpy as np
 
-# Availability in the wheel and successful initialization are separate checks.
-# Sionna requires a vectorized, polarized variant.
-_GPU_VARIANTS = ("cuda_ad_mono_polarized", "metal_ad_mono_polarized")
-_CPU_VARIANT = "llvm_ad_mono_polarized"
-
-_failures: list[str] = []
-_requested_variant = os.environ.get("SRTS_MITSUBA_VARIANT")
-if _requested_variant and _requested_variant not in (*_GPU_VARIANTS, _CPU_VARIANT):
-    raise ValueError(f"Unsupported SRTS_MITSUBA_VARIANT: {_requested_variant}")
-for _candidate in ([_requested_variant] if _requested_variant else (*_GPU_VARIANTS, _CPU_VARIANT)):
-    if _candidate not in mi.variants():
-        _failures.append(f"{_candidate}: not compiled into this Mitsuba build")
-        continue
-    try:
-        mi.set_variant(_candidate)
-        break
-    except Exception as exc:  # noqa: BLE001 — any init failure means "try the next one"
-        reason = str(exc).strip().partition("\n")[0] or type(exc).__name__
-        _failures.append(f"{_candidate}: {reason}")
-        print(f"[startup] Mitsuba variant {_candidate!r} unavailable: {reason}")
-else:
-    system = platform.system()
-    if system == "Darwin":
-        _llvm_help = (
-            "Check the Metal initialization error above. For CPU fallback, "
-            "install Homebrew LLVM with `brew install llvm` and retry."
-        )
-    elif system == "Windows":
-        _llvm_help = (
-            "For CUDA, check that your NVIDIA driver supports Mitsuba's CUDA/OptiX backend.\n"
-            "For CPU fallback, install LLVM for Windows (x64) and set "
-            "DRJIT_LIBLLVM_PATH to the full path of LLVM-C.dll."
-        )
-    else:
-        _llvm_help = (
-            "With no NVIDIA GPU, the CPU path needs the LLVM runtime:\n"
-            "  sudo apt install llvm-runtime\n"
-            "or point Dr.Jit at an existing one with DRJIT_LIBLLVM_PATH."
-        )
-    raise RuntimeError(
-        "No usable Mitsuba variant — cannot ray-trace on this machine.\n"
-        + "\n".join(f"  - {f}" for f in _failures)
-        + "\n\n"
-        + _llvm_help
-    )
-
-print(f"[startup] Ray tracing via {mi.variant()!r}.")
+from .rt_bootstrap import GPU_VARIANTS as _GPU_VARIANTS, failures as _failures, mi
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic_core import to_json
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from .building_generator import GeneratedBuilding, generate_building
-from .csi_runs import CsiExportRequest, CsiRun, CsiRunRequest, solve_csi_run
-from .csi_store import ArchivedCsiRun, CsiRunStore, csi_runs_dir
+from .csi_runs import CsiExportRequest, CsiRun, CsiRunRequest, replay_handover, solve_csi_run
+from .csi_appearance import Appearance
+from .csi_store import ArchivedCsiRun, CsiCaptureRequest, CsiRefinementRequest, CsiRunStore, csi_runs_dir
+from .csi_service import capture_archived_csi
+from .csi_window import compare_window
 from .linklevel import compute_link_kpis
 from .linkphy import phy_available, run_pusch_ber_sweep
 from .models import (
@@ -115,6 +64,8 @@ from .models import (
     CIRRequest,
     CoveragePreflight,
     ChannelGridRequest,
+    HandoverAnalysis,
+    HandoverConfig,
     LinkKpiRequest,
     LinkKpiResponse,
     MobilityRequest,
@@ -135,7 +86,7 @@ from .scene_import import MAX_UPLOAD, import_meshes
 from .scene_package import read_scene_package
 from .simulation_jobs import (
     JobKind, SimulationCancelled, SimulationJobConflict, SimulationJobContext, SimulationJobQueue,
-    SimulationQueueFull,
+    SimulationQueueFull, SOLVER_LOCK as _solve_lock,
 )
 from .solver_runtime import package_version, solver_runtime
 from .version import APP_VERSION
@@ -158,8 +109,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Sionna/Mitsuba is single-threaded; serialize solves.
-_solve_lock = threading.Lock()
 _simulation_jobs = SimulationJobQueue(_solve_lock)
 _last_solve: dict | None = None
 _active_solve: dict | None = None
@@ -208,6 +157,7 @@ def _solve_error(exc: Exception, label: str) -> HTTPException:
 
 @app.get("/api/health")
 def health() -> dict:
+    phy = phy_available()
     return {
         "ok": True,
         "app": "SionnaRTStudio",
@@ -219,8 +169,8 @@ def health() -> dict:
         "fallbackReasons": _failures,
         "activeSolve": _active_solve,
         "lastSolve": _last_solve,
-        "phy": phy_available(),
-        "sionnaPhyVersion": package_version("sionna") if phy_available() else None,
+        "phy": phy,
+        "sionnaPhyVersion": package_version("sionna") if phy else None,
     }
 
 
@@ -334,16 +284,16 @@ def _get_csi_run(run_id: str, project_id: UUID | None) -> CsiRun | ArchivedCsiRu
     return run
 
 
-def _create_csi_run(req: CsiRunRequest, context: SimulationJobContext | None = None) -> dict:
+def _create_csi_run(req: CsiRunRequest, context: SimulationJobContext | None = None,
+                    *, refinement: dict | None = None, appearance: Appearance = Appearance("geometry")) -> dict:
     checkpoint = context.checkpoint if context else None
+    if isinstance(req, CsiCaptureRequest):
+        if req.projectId is not None:
+            appearance = Appearance.capture(req.sceneVisual, {obj.id for obj in req.buildings})
+        # An explicit base model keeps GLB bytes out of request.json and replay metadata.
+        req = CsiRunRequest(**{key: getattr(req, key) for key in CsiRunRequest.model_fields})
     if req.projectId is not None:
-        try:
-            project_dir = _csi_store.prepare(req.projectId)
-            run = solve_csi_run(req, staging_parent=project_dir, checkpoint=checkpoint)
-            _csi_store.publish(req.projectId, run, checkpoint=checkpoint,
-                               before_publish=context.commit if context else None)
-        except OSError as exc:
-            raise RuntimeError(f"CSI run could not be saved to project history: {exc.strerror or exc}") from exc
+        return capture_archived_csi(_csi_store, req, context, refinement=refinement, appearance=appearance)
     else:
         run = solve_csi_run(req, checkpoint=checkpoint)
         try:
@@ -360,7 +310,7 @@ def _create_csi_run(req: CsiRunRequest, context: SimulationJobContext | None = N
 
 
 @app.post("/api/csi-runs")
-def api_csi_run(req: CsiRunRequest) -> dict:
+def api_csi_run(req: CsiCaptureRequest) -> dict:
     try:
         with _solve_operation("csi"):
             return _create_csi_run(req)
@@ -368,7 +318,7 @@ def api_csi_run(req: CsiRunRequest) -> dict:
         raise _solve_error(exc, "CSI calculation failed") from exc
 
 
-def _submit_simulation_job(kind: JobKind, req: CsiRunRequest | RadioMapRequest, job_id: UUID | None,
+def _submit_simulation_job(kind: JobKind, req: CsiRunRequest | CsiRefinementRequest | RadioMapRequest, job_id: UUID | None,
                            calculate: Callable[[SimulationJobContext], object]) -> dict:
     def run(context: SimulationJobContext) -> object:
         with _track_solve(kind):
@@ -392,8 +342,25 @@ def _encode_simulation_job(job: dict, status_code: int = 200) -> Response:
 
 
 @app.post("/api/simulation-jobs/csi", status_code=202)
-def api_start_csi_job(req: CsiRunRequest, jobId: UUID | None = None) -> Response:
+def api_start_csi_job(req: CsiCaptureRequest, jobId: UUID | None = None) -> Response:
     job = _submit_simulation_job("csi", req, jobId, lambda context: _create_csi_run(req, context))
+    return _encode_simulation_job(job, status_code=202)
+
+
+@app.post("/api/simulation-jobs/csi/refine", status_code=202)
+def api_start_csi_refinement(plan: CsiRefinementRequest, jobId: UUID | None = None) -> Response:
+    source = _get_archived_run(plan.projectId, plan.parentRunId)
+    try:
+        request, metadata = source.refinement(plan)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (OSError, KeyError, TypeError) as exc:
+        raise HTTPException(status_code=409, detail="The saved trajectory inputs are incomplete or unreadable.") from exc
+    def calculate(context: SimulationJobContext) -> dict:
+        appearance = source.read_appearance({obj.id for obj in request.buildings})
+        return _create_csi_run(request, context, refinement=metadata, appearance=appearance)
+
+    job = _submit_simulation_job("csi", plan, jobId, calculate)
     return _encode_simulation_job(job, status_code=202)
 
 
@@ -448,30 +415,59 @@ def api_csi_history_detail(project_id: UUID, run_id: str) -> dict:
 
 @app.get("/api/csi-runs/{run_id}/preview")
 def api_csi_preview(run_id: str, txId: str, rxId: str, sampleIndex: int = 0,
-                    projectId: UUID | None = None) -> dict:
+                    projectId: UUID | None = None, allPaths: bool = False) -> dict:
     run = _get_csi_run(run_id, projectId)
     try:
-        return run.preview(sampleIndex, txId, rxId)
+        return run.preview(sampleIndex, txId, rxId, all_paths=allPaths)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except (OSError, zipfile.BadZipFile, KeyError) as exc:
         raise _solve_error(exc, "CSI run preview could not be read") from exc
 
 
-@app.post("/api/csi-runs/{run_id}/export")
-def api_csi_export(run_id: str, req: CsiExportRequest, projectId: UUID | None = None) -> FileResponse:
+@app.post("/api/csi-runs/{run_id}/handover", response_model=HandoverAnalysis)
+def api_csi_handover(run_id: str, config: HandoverConfig, projectId: UUID | None = None) -> HandoverAnalysis:
     run = _get_csi_run(run_id, projectId)
-    directory = TemporaryDirectory(prefix="srts_csi_export_")
-    archive = Path(directory.name) / "run.zip"
+    try:
+        return replay_handover(run.summary, config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise _solve_error(exc, "CSI run summary could not be read") from exc
+
+
+@app.post("/api/projects/{project_id}/csi-runs/{run_id}/handover-window")
+def api_csi_handover_window(project_id: UUID, run_id: str, config: HandoverConfig) -> dict:
+    """Resolve the source from the saved child, never from a caller-supplied second run."""
+    try:
+        local = _get_archived_run(project_id, run_id).verified_summary()
+        meta = local.get("refinement")
+        if not isinstance(meta, dict) or not isinstance(meta.get("parentRunId"), str):
+            raise HTTPException(status_code=400, detail="Select a saved local trajectory refinement")
+        parent = _get_archived_run(project_id, meta["parentRunId"]).verified_summary()
+        return compare_window(parent, local, config)
+    except (OSError, ValueError, KeyError, IndexError, TypeError, OverflowError) as exc:
+        raise HTTPException(status_code=409, detail="Recorded trajectories are incomplete or cannot be aligned") from exc
+
+
+@app.post("/api/csi-runs/{run_id}/export")
+def api_csi_export(run_id: str, req: CsiExportRequest, projectId: UUID | None = None) -> StreamingResponse:
+    run = _get_csi_run(run_id, projectId)
+    archive = TemporaryFile()
     try:
         fronthaul = req.fronthaulMbpsByTxId if "fronthaulMbpsByTxId" in req.model_fields_set else None
         run.write_export(archive, fronthaul)
+        length = archive.tell()
+        archive.seek(0)
+        filename = f"sionna_rt_csi_{run.summary['mode']}_{run_id[:8]}.zip"
     except Exception as exc:
-        directory.cleanup()
+        archive.close()
         raise _solve_error(exc, "CSI export failed") from exc
-    return FileResponse(archive, media_type="application/zip", background=BackgroundTask(directory.cleanup),
-                        filename=f"sionna_rt_csi_{run.summary['mode']}_{run_id[:8]}.zip",
-                        headers={"Cache-Control": "no-store"})
+
+    return StreamingResponse(iter(lambda: archive.read(1024 * 1024), b""), media_type="application/zip",
+                             background=BackgroundTask(archive.close),
+                             headers={"Cache-Control": "no-store", "Content-Length": str(length),
+                                      "Content-Disposition": f'attachment; filename="{filename}"'})
 
 
 # ── PHY BER/BLER background job (Tier 2) ────────────────────────────────────

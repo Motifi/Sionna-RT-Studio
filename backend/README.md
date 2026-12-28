@@ -6,6 +6,18 @@ frontend sends (ENU meters) and returns paths / coverage in the exact shapes the
 frontend already uses (`src/types.ts`). Scenes are cached by a geometry hash, so
 consecutive solves over the same area reuse one build.
 
+## Local agents and trajectory timing
+
+The [local MCP and Python guide](../docs/agent-mcp.md) covers the dedicated
+workspace and the static and trajectory CSI tools. The browser and stdio host share CSI
+capture and publication. Stdio needs no running HTTP server. Use the existing
+Studio Python environment to run `python -I -B scripts/studio_agent_example.py --brief`.
+
+For the trajectory API, [A3 v3 timing and verification](../docs/a3-timing.md)
+explains the first qualifying observation, interruption rules, legacy archives
+and offline checks. Trajectory controls belong to Studio's existing mobility
+and CSI APIs. Agents can also submit explicit trajectory samples through the same local host.
+
 ## Requirements
 
 - Startup tries the `cuda_ad_mono_polarized` and `metal_ad_mono_polarized`
@@ -134,8 +146,11 @@ manifest. Use `null` for an unset capacity or `0` for an explicit zero.
 The ZIP includes the original `csi.npz`, a manifest with SHA-256 checksums,
 `request.json` with resolved positions and velocities, and the solver's
 `scene.xml` and PLY meshes. On a machine with the bundled dependency versions
-and a usable Mitsuba backend, extract the ZIP and run `python replay_csi.py`
-in that directory. It verifies the files and writes `csi-replay.npz` offline.
+and a usable Mitsuba backend, extract a trusted ZIP in a new private directory.
+From a trusted checkout run `python -I -B backend/csi_replay.py /absolute/extraction`.
+It consumes verified inputs offline and exclusively creates `csi-replay.npz`.
+Never execute scripts from unknown archives. Embedded checksums cannot authenticate
+a writer who can also replace the manifest.
 
 `options` selects the ray interaction types and both scene arrays.
 

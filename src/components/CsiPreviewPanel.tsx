@@ -1,15 +1,29 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowRight, Loader2, Pause, Play, Waves } from 'lucide-react';
-import type { CsiLinkPreview, CsiRun, CsiRunMode, CsiRunOutput, CsiSelection } from '../api';
+import type { CsiLinkPreview, CsiRefinementRequest, CsiRun, CsiRunMode, CsiRunOutput, CsiSelection, HandoverConfig } from '../api';
 import { useI18n } from '../i18n';
-import type { trajectorySampling } from '../lib/trajectory';
+import { MAX_LINK_SNAPSHOTS, MAX_TRAJECTORY_SAMPLES, type trajectorySampling } from '../lib/trajectory';
+import type { TrajectoryTrace } from '../lib/trajectoryDiagnostics';
+import type { FollowMode } from '../lib/trajectoryPlayback';
+import type { TrajectoryPlayback } from '../lib/useTrajectoryPlayback';
+import { TrajectoryDiagnostics } from './TrajectoryDiagnostics';
+import { updateDraft } from '../lib/updateDraft';
+import { MAX_TRIAL_DRAFTS } from './TrajectoryHandover';
+import { TrajectorySamplingAdvice } from './TrajectorySamplingAdvice';
+import { TrajectoryRefinement } from './TrajectoryRefinement';
+import type { ProfileRow } from '../lib/pathProfile';
+import { CsiPathInspector } from './CsiPathInspector';
 import { CIR_SIZE_LIMIT, FULL_CSI_SIZE_LIMIT, formatCsiBytes, type CsiSizeEstimate } from '../lib/csiSize';
 
 interface CsiPreviewPanelProps {
   run: CsiRun | null;
   stale: boolean;
   expired?: boolean;
-  running: CsiRunMode | null;
+  running: CsiRunMode | 'refine' | null;
+  refining: boolean;
+  refinementDisabled: boolean;
+  onRefine: (request: CsiRefinementRequest) => void;
+  onReturnToParent: () => void;
   error: string;
   staticDisabledReason?: string;
   trajectoryDisabledReason?: string;
@@ -24,15 +38,17 @@ interface CsiPreviewPanelProps {
   onOutputChange: (output: CsiRunOutput) => void;
   onRun: (mode: CsiRunMode) => void;
   selection: CsiSelection | null;
-  onSelect: (selection: CsiSelection) => void;
+  playback: TrajectoryPlayback;
+  focusedRay: ProfileRow | null;
+  onFocusRay: (row: ProfileRow | null) => void;
   link: CsiLinkPreview | null;
   linkLoading: boolean;
   linkError?: string;
   onOpenExport?: () => void;
   onOpenDiagnostics?: () => void;
   onOpenTrajectory?: () => void;
-  active?: boolean;
   historical?: boolean;
+  temporary?: boolean;
   presetMode?: { mode: CsiRunMode };
   sampling?: ReturnType<typeof trajectorySampling>;
   jobStatus?: ReactNode;
@@ -81,20 +97,23 @@ function FrequencyResponse({ link }: { link: CsiLinkPreview }) {
 }
 
 export function CsiPreviewPanel({
-  run, stale, expired, running, error, staticDisabledReason, trajectoryDisabledReason, trajectoryReceiverName,
+  refining, refinementDisabled, onRefine, onReturnToParent,
+  run, stale, expired, running, error, staticDisabledReason, trajectoryDisabledReason, trajectoryReceiverName, temporary = false,
   trajectoryReceiver, gridControls, trajectoryControls, mixedArrays,
   staticEstimate, trajectoryEstimate, output, onOutputChange,
-  onRun, selection, onSelect, link, linkLoading, linkError, onOpenExport, onOpenDiagnostics, onOpenTrajectory, active = true, historical = false, presetMode, sampling, jobStatus,
+  onRun, selection, playback, focusedRay, onFocusRay, link, linkLoading, linkError, onOpenExport, onOpenDiagnostics, onOpenTrajectory, historical = false, presetMode, sampling, jobStatus,
 }: CsiPreviewPanelProps) {
   const { t } = useI18n();
   const [mode, setMode] = useState<CsiRunMode>('static');
-  const [playingRunId, setPlayingRunId] = useState<string | null>(null);
-  const sampleIndex = selection?.sampleIndex ?? 0;
+  const { trace, sampleIndex, playing, canPlay, togglePlayback, pause, seek, select: onSelect,
+    threshold, setThreshold } = playback;
+  const [baseline, setBaseline] = useState<TrajectoryTrace | null>(null);
+  // The panel is keyed by project and import. Only drafts survive changing runs.
+  const [trialDrafts, setTrialDrafts] = useState<ReadonlyMap<string, HandoverConfig>>(() => new Map());
+  const resultHeading = useRef<HTMLHeadingElement>(null);
   const sampleCount = run?.timeSeconds.length ?? 0;
   const unavailable = stale || expired;
-  const resultDisabled = unavailable || (!!running && !historical);
-  const canPlay = active && !resultDisabled && run?.mode === 'trajectory' && !!selection && sampleCount > 1;
-  const playing = canPlay && playingRunId === run.runId && sampleIndex < sampleCount - 1;
+  const resultDisabled = unavailable || (!!running && !historical && !refining);
   const isTrajectory = mode === 'trajectory';
   const estimate = isTrajectory ? trajectoryEstimate : staticEstimate;
   const disabledReason = isTrajectory ? trajectoryDisabledReason : staticDisabledReason;
@@ -105,35 +124,13 @@ export function CsiPreviewPanel({
   useEffect(() => {
     if (presetMode) {
       setMode(presetMode.mode);
-      setPlayingRunId(null);
+      pause();
     }
-  }, [presetMode]);
+  }, [presetMode, pause]);
 
   useEffect(() => {
-    if (!canPlay) setPlayingRunId(null);
-  }, [canPlay]);
-
-  useEffect(() => {
-    if (!playing || !run || !selection) return;
-    const delayMs = (run.timeSeconds[sampleIndex + 1] - run.timeSeconds[sampleIndex]) * 1000;
-    const timer = window.setTimeout(() => onSelect({ ...selection, sampleIndex: sampleIndex + 1 }), Math.max(45, delayMs));
-    return () => window.clearTimeout(timer);
-  }, [playing, run, sampleIndex, selection, onSelect]);
-
-  const seek = (index: number) => {
-    setPlayingRunId(null);
-    if (selection) onSelect({ ...selection, sampleIndex: index });
-  };
-
-  const togglePlayback = () => {
-    if (!canPlay || !run || !selection) return;
-    if (playing) {
-      setPlayingRunId(null);
-      return;
-    }
-    if (sampleIndex >= sampleCount - 1) onSelect({ ...selection, sampleIndex: 0 });
-    setPlayingRunId(run.runId);
-  };
+    if (trace) resultHeading.current?.scrollIntoView({ block: 'start' });
+  }, [trace]);
 
   const staticLinks = new Map(run?.links.map(({ txId, rxId, metrics }) => [JSON.stringify([txId, rxId]), metrics]));
   const trajectoryLinks = new Map(run?.steps?.[sampleIndex]?.perTx?.map((item) => [item.txId, item]));
@@ -160,7 +157,7 @@ export function CsiPreviewPanel({
             aria-pressed={mode === value}
             onClick={() => {
               setMode(value);
-              setPlayingRunId(null);
+              pause();
             }}
             className={`rounded border px-2 py-1.5 text-xs font-semibold transition cursor-pointer ${
               mode === value
@@ -183,16 +180,28 @@ export function CsiPreviewPanel({
           {t('Each trajectory sample traces an independent geometric snapshot. Use it for position-by-position comparisons.',
             '轨迹中每个采样点独立追踪几何信道，适合逐位置比较。')}
         </p>
-        {sampling && <p id="csi-actual-trajectory-sampling" className="readout text-xs text-slate-700">
-          {t(
-            `${sampling.sampleCount} samples · ${sampling.durationSeconds.toFixed(2)} s · mean interval ${sampling.intervalMs.toFixed(1)} ms`,
-            `${sampling.sampleCount} 个样点 · ${sampling.durationSeconds.toFixed(2)} 秒 · 平均间隔 ${sampling.intervalMs.toFixed(1)} 毫秒`,
-          )}
-          {sampling.capped && <span className="mt-1 block text-amber-800">
-            {t('The 100-sample cap increased the interval. Shorten the route to keep the requested spacing.',
-              '已达到 100 个样点上限。若要保持所设间隔，请缩短路线。')}
-          </span>}
-        </p>}
+        {sampling && <div id="csi-actual-trajectory-sampling" className="grid gap-1.5 rounded-md border border-[var(--line)] p-2.5 text-[11px] text-slate-700">
+          <div className="flex flex-wrap items-baseline justify-between gap-1">
+            <strong>{t('3D route', '三维轨迹')}</strong>
+            <span className="readout">{sampling.distanceM?.toFixed(2)} m · {sampling.durationSeconds.toFixed(2)} s</span>
+          </div>
+          <div className="flex flex-wrap justify-between gap-1">
+            <span>{t('Samples', '样点')} <b className="readout">{sampling.sampleCount} / {MAX_TRAJECTORY_SAMPLES}</b></span>
+            <span className={sampling.exceedsLinkLimit ? 'text-red-700' : ''}>{t('Link snapshots', '链路快照')}{' '}
+              <b className="readout">{sampling.linkSnapshots} / {MAX_LINK_SNAPSHOTS}</b></span>
+          </div>
+          <div>{t('Interval (mean / max)', '间隔（平均 / 最大）')}{' '}
+            <b className="readout">{sampling.intervalMs.toFixed(1)} / {sampling.maxIntervalMs.toFixed(1)} ms</b>
+          </div>
+          {sampling.overTarget && <p className="text-amber-800">{sampling.capped
+            ? t('Sample limit reached. All turns are retained with coarser spacing.', '已到样点上限。保留所有拐点，部分间隔增大。')
+            : t('Elevation changes increased the longest interval.', '标高变化使最长间隔超过设定值。')}</p>}
+          {sampling.overTtt > 0 && <p className="leading-relaxed text-amber-800">
+            {t(`${sampling.overTtt}/${sampling.sampleCount - 1} intervals exceed A3 TTT (${sampling.tttMs} ms). Switches between samples may be missed.`,
+              `${sampling.overTtt}/${sampling.sampleCount - 1} 个间隔超过 A3 触发时间（${sampling.tttMs} ms）。可能漏掉样点间的切换。`)}
+          </p>}
+          <TrajectorySamplingAdvice sampling={sampling} temporary={temporary} />
+        </div>}
       </>}
 
       <div className="grid gap-1">
@@ -236,7 +245,7 @@ export function CsiPreviewPanel({
         <button
           id={`btn-run-csi-${mode}`}
           type="button"
-          onClick={() => { setPlayingRunId(null); onRun(mode); }}
+          onClick={() => { pause(); onRun(mode); }}
           disabled={!!running || !!disabledReason}
           aria-describedby={runDescription || undefined}
           className="btn-signal flex w-full items-center justify-center gap-2 px-3 py-2 text-sm cursor-pointer disabled:cursor-not-allowed"
@@ -263,14 +272,15 @@ export function CsiPreviewPanel({
         )}
       </div>
 
-      {jobStatus}
-      {error && <p role="alert" className="rounded border border-red-200 bg-red-50 p-2 text-xs text-red-700">{error}</p>}
       </>}
+      {!historical && !refining && jobStatus}
+      {error && <p role="status" className="rounded border border-amber-200 bg-amber-50 p-2 text-xs text-amber-900">{error}</p>}
+      {refining && (!hasMatrix || unavailable || !trace) && jobStatus}
 
       {hasMatrix && (
         <>
           <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 border-t border-[var(--line)] pt-3">
-            <h4 className="text-sm font-semibold text-slate-900">{run.mode === 'static' ? t('Static CSI result', '静态 CSI 结果') : t('Trajectory CSI result', '轨迹 CSI 结果')}</h4>
+            <h4 ref={resultHeading} className="scroll-mt-3 text-sm font-semibold text-slate-900">{run.mode === 'static' ? t('Static CSI result', '静态 CSI 结果') : t('Trajectory CSI result', '轨迹 CSI 结果')}</h4>
             <span className="text-[11px] text-slate-600">{run.txIds.length} AP · {run.rxIds.length} UE</span>
           </div>
           {unavailable && (
@@ -292,7 +302,7 @@ export function CsiPreviewPanel({
             </span>}
           </p>
           {run.mode === 'trajectory' && (
-            <div className="flex flex-col gap-2 rounded border border-[var(--line)] p-3">
+            <div key={run.runId} className="flex flex-col gap-2 rounded border border-[var(--line)] p-3">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -319,6 +329,30 @@ export function CsiPreviewPanel({
                 disabled={resultDisabled || sampleCount <= 1}
                 className="w-full accent-[var(--accent)]"
               />
+              {!resultDisabled && trace && trace.txIds.length > 1 && (
+                <label className="flex flex-wrap items-center justify-between gap-1 text-[11px] font-medium text-slate-700">
+                  {t('AP selection', '查看链路')}
+                  <select id="trajectory-follow" value={playback.mode} className="min-w-0 rounded border border-[var(--line)] bg-white px-1.5 py-1 text-xs"
+                    onChange={event => playback.setFollow(event.target.value as FollowMode)}>
+                    <option value="fixed">{t('Fixed AP', '固定 AP')}</option>
+                    <option value="best">{t('Follow strongest', '跟随最强 AP')}</option>
+                    {trace.handover && <option value="a3">{t('Follow recorded A3', '跟随原 A3 服务 AP')}</option>}
+                  </select>
+                </label>
+              )}
+              {!resultDisabled && trace && <TrajectoryRefinement run={run} index={sampleIndex} maxIntervalMs={trace.maxIntervalMs}
+                pause={pause} disabled={refinementDisabled || !!running || playing} onRefine={onRefine} onReturn={onReturnToParent} />}
+              {refining && !unavailable && trace && jobStatus}
+              {!resultDisabled && (trace ? <TrajectoryDiagnostics
+                trace={trace} index={sampleIndex} txId={selection.txId} seek={seek}
+                draft={trialDrafts.get(run.runId) ?? null}
+                parentDraft={run.refinement && trialDrafts.get(run.refinement.parentRunId)}
+                onEditDraft={next => setTrialDrafts(previous => updateDraft(previous, run.runId, next, MAX_TRIAL_DRAFTS))}
+                threshold={threshold} setThreshold={setThreshold} baseline={baseline} onBaseline={setBaseline} />
+                : <p role="status" className="text-xs text-amber-800">
+                  {t('Incomplete trajectory measurements. Route diagnostics are unavailable.',
+                    '轨迹测量数据不完整，无法分析轨迹质量。')}
+                </p>)}
             </div>
           )}
 
@@ -401,22 +435,18 @@ export function CsiPreviewPanel({
             </figure>
           )}
 
-          {run.mode === 'trajectory' && run.handover && (
-            <details className="rounded border border-[var(--line)] bg-[#f5f3ec] p-2.5">
+          {!resultDisabled && (
+            <details id="csi-path-inspector" className="min-w-0 rounded-md border border-[var(--line)] p-2.5"
+              onToggle={event => { if (!event.currentTarget.open) onFocusRay(null); }}>
               <summary className="cursor-pointer text-xs font-semibold text-slate-800">
-                {t(`A3 handovers · ${run.handover.handoverCount}`, `A3 切换 · ${run.handover.handoverCount} 次`)}
+                {t('Power delay profile & rays', '功率时延谱与射线')}
+                {link && <span className="readout ml-2 font-normal text-slate-600">
+                  {t(`${link.metrics.numPaths} paths total`, `共 ${link.metrics.numPaths} 条路径`)}
+                </span>}
               </summary>
-              <p className="mt-2 text-[11px] text-slate-600">{t(`${run.handover.pingPongCount} ping-pong events`, `${run.handover.pingPongCount} 次乒乓切换`)}</p>
-              <ul className="mt-1 max-h-36 space-y-1 overflow-y-auto text-xs">
-                {run.handover.events.map((event) => (
-                  <li key={`${event.stepIndex}-${event.toTxId}`}>
-                    <button type="button" onClick={() => seek(event.stepIndex)} disabled={resultDisabled} className="w-full rounded border border-[var(--line)] bg-white px-2 py-1 text-left disabled:opacity-50">
-                      <span className="mr-1 readout">{event.timeS.toFixed(3)} s</span>
-                      {event.fromTxName} → {event.toTxName}{event.pingPong ? t(' · ping-pong', ' · 乒乓') : ''}
-                    </button>
-                  </li>
-                ))}
-              </ul>
+              {link ? <CsiPathInspector link={link} run={run} selection={selection}
+                focused={focusedRay} onFocus={onFocusRay} pause={pause} />
+                : <p className="mt-1 break-words text-xs text-slate-600">{linkError || t('Loading…', '读取中…')}</p>}
             </details>
           )}
           {!resultDisabled && onOpenExport && (

@@ -23,6 +23,7 @@ import { LinkPanel } from './components/LinkPanel';
 import { CoverageLegend, CoveragePanel } from './components/CoveragePanel';
 import { FronthaulControl, RouteControls, TrajectorySimulationControls } from './components/PlanningControls';
 import { CsiPreviewPanel } from './components/CsiPreviewPanel';
+import { pathIdentity, type ProfileRow } from './lib/pathProfile';
 import { CsiHistoryPicker, useCsiHistory } from './components/CsiHistory';
 import { GeographyPanel } from './components/GeographyPanel';
 import { AnalysisPanel } from './components/AnalysisPanel';
@@ -39,12 +40,12 @@ import {
   getWaypointPosition,
 } from './utils';
 import { ApiRequestError, solveLink, readCoveragePreflight, readBackendHealth, inspectScene, inspectCsiLink, importScenePackage, readSolverRoofs, generateBuilding } from './api';
-import type { BackendHealth, SceneInspection, CsiRun, CsiRunMode, CsiRunOutput, CsiSelection, CsiLinkPreview, CsiRunRequest, CoverageJobRequest, HandoverConfig } from './api';
+import type { BackendHealth, SceneInspection, CsiRun, CsiRunMode, CsiRunOutput, CsiSelection, CsiLinkPreview, CsiRunRequest, CsiRefinementRequest, CoverageJobRequest, HandoverConfig } from './api';
 import {
   clearAutosavedProject,
   loadAutosavedProject,
   newProjectId,
-  parseProjectDocument,
+  parseProjectImport,
   replaceUnreadableAutosave,
   saveAutosavedProject,
   StudioProjectState,
@@ -55,12 +56,15 @@ import {
 import type { ProjectAutosaveStatus, StudioProjectDocument, StudioWorkspace } from './project';
 import { STARTER_ANCHOR, STARTER_AP, STARTER_BUILDINGS, STARTER_ROUTE, STARTER_UE } from './starterScene';
 import { URBAN_DEMO, urbanDeployment } from './urbanDemo';
-import { deviceAtRunPosition, sampleTrajectory, trajectorySampling } from './lib/trajectory';
+import { deviceAtRunPosition, MAX_LINK_SNAPSHOTS, MAX_TRAJECTORY_SAMPLES, sampleTrajectory, trajectorySampling } from './lib/trajectory';
+import { useTrajectoryPlayback } from './lib/useTrajectoryPlayback';
 import { compareCoverage, type CoverageSnapshot } from './lib/coverageComparison';
 import { startCsiJob, startCoverageJob, type SimulationJob } from './lib/simulationJobs';
 import { useSimulationTask } from './lib/useSimulationTask';
+import { checkCsiJob } from './lib/csiOwnership';
 import { ExperimentPresets } from './components/ExperimentPresets';
 import { SimulationJobStatus } from './components/SimulationJobStatus';
+import { CsiJobFailure } from './components/CsiJobFailure';
 import { starterExperiment, type ExperimentPreset } from './lib/experimentPresets';
 import type { WaypointFrame } from './types';
 
@@ -168,6 +172,7 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
   const { t } = useI18n();
   const [temporary, setTemporary] = useState(startTemporary);
   const [projectId, setProjectId] = useState(() => initialProjectId ?? newProjectId());
+  const [importCount, setImportCount] = useState(0);
   const [anchor, setAnchor] = useState<GeoAnchor>(
     () => initialProject?.scene.anchor ?? STARTER_ANCHOR,
   );
@@ -985,9 +990,12 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
 
 
   const handleImportProject = (text: string) => {
-    const document = parseProjectDocument(text);
+    const { project: document, oldSchema } = parseProjectImport(text);
     const imported = document.state;
     setProjectId(document.projectId);
+    // Importing the same project ID must also clear transient comparison pins and controls.
+    setImportCount(count => count + 1);
+    setPresetMode(undefined);
     closeBuildingDialog();
     saveImportedProject();
     simulationScrollPositions.current = {};
@@ -997,6 +1005,7 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
     setLiveCsiSelection(null);
     setHistorySelection(undefined);
     history.close();
+    history.refresh();
     setCsiIssue(null);
     setCsiReceiverId(null);
     setExpiredRunId(null);
@@ -1068,6 +1077,7 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
     setCoverageResult(null);
     setCoverageIssue(null);
     setSolveError(null);
+    return { oldSchema };
   };
 
   const restoreExperimentInputs = (before: StudioProjectState) => {
@@ -1174,9 +1184,10 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
   const history = useCsiHistory(projectId, backendOnline && !temporary);
   const [historySelection, setHistorySelection] = useState<{ runId: string; selection: CsiSelection }>();
   const [csiOutput, setCsiOutput] = useState<CsiRunOutput>('cir_cfr');
-  const csiTask = useSimulationTask<CsiRunRequest, CsiRun>(startCsiJob);
-  const [submittedCsiMode, setSubmittedCsiMode] = useState<CsiRunMode>('static');
+  const csiTask = useSimulationTask<CsiRunRequest | CsiRefinementRequest, CsiRun>(startCsiJob, checkCsiJob);
+  const [submittedCsiMode, setSubmittedCsiMode] = useState<CsiRunMode | 'refine'>('static');
   const csiRunning = csiTask.busy ? submittedCsiMode : null;
+  const csiFailed = !csiTask.busy && (csiTask.job?.status === 'failed' || !!csiTask.error);
   const [csiIssue, setCsiIssue] = useState<LocalizedText | null>(null);
   const [csiReceiverId, setCsiReceiverId] = useState<string | null>(null);
   const [expiredRunId, setExpiredRunId] = useState<string | null>(null);
@@ -1216,34 +1227,43 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
   const csiSelection = React.useMemo(() => {
     if (!historicalRun) return liveCsiSelection;
     if (historySelection?.runId === historicalRun.runId) return historySelection.selection;
-    return { txId: historicalRun.txIds[0], rxId: historicalRun.rxIds[0], sampleIndex: 0 };
+    const sampleIndex = historicalRun.refinement?.localCenterIndex ?? 0;
+    const centerTx = historicalRun.refinement && historicalRun.steps?.[sampleIndex]?.servingTxId;
+    return { txId: centerTx ?? historicalRun.txIds[0], rxId: historicalRun.rxIds[0], sampleIndex };
   }, [historicalRun, historySelection, liveCsiSelection]);
   const selectCsiSample = React.useCallback((selection: CsiSelection) => {
     if (historicalRun) setHistorySelection({ runId: historicalRun.runId, selection });
     else setLiveCsiSelection(selection);
   }, [historicalRun]);
-  const csiStale = !historicalRun && !!csiResult && csiResult.key !== keyForCsi(csiResult.run.mode, csiResult.run.rxIds[0]);
+  const liveCsiStale = !!csiResult && csiResult.key !== keyForCsi(csiResult.run.mode, csiResult.run.rxIds[0]);
+  const csiStale = !historicalRun && liveCsiStale;
+  const returnSample = liveCsiSelection && !liveCsiStale && csiResult?.run.mode === 'trajectory'
+    && csiResult.run.runId !== expiredRunId ? liveCsiSelection.sampleIndex + 1 : null;
   const csiExpired = !!csiRun && csiRun.runId === expiredRunId;
   const currentRunId = csiStale || csiExpired ? null : csiRun?.runId;
+  const activeCsiRunId = useRef(currentRunId);
+  activeCsiRunId.current = workspace === 'preview' && simulationTask === 'csi' ? currentRunId : null;
+  const [focusedRay, setFocusedRay] = useState<ProfileRow | null>(null);
 
   const csiLink = loadedCsiLink && loadedCsiLink.runId === currentRunId && loadedCsiLink.selection === csiSelection
     ? loadedCsiLink.link : null;
   useEffect(() => {
     setLoadedCsiLink(null);
+    setFocusedRay(null);
     setCsiLinkError('');
     setCsiLinkLoading(false);
     if (!currentRunId || !csiSelection) return;
-    let current = true;
+    const controller = new AbortController();
     setCsiLinkLoading(true);
-    inspectCsiLink(currentRunId, csiSelection, csiProjectId).then(
-      link => { if (current) setLoadedCsiLink({ runId: currentRunId, selection: csiSelection, link }); },
+    inspectCsiLink(currentRunId, csiSelection, csiProjectId, { signal: controller.signal }).then(
+      link => { if (!controller.signal.aborted) setLoadedCsiLink({ runId: currentRunId, selection: csiSelection, link }); },
       error => {
-        if (!current) return;
+        if (controller.signal.aborted) return;
         if (error instanceof ApiRequestError && error.status === 404) setExpiredRunId(currentRunId);
         else setCsiLinkError(error instanceof Error ? error.message : String(error));
       },
-    ).finally(() => { if (current) setCsiLinkLoading(false); });
-    return () => { current = false; };
+    ).finally(() => { if (!controller.signal.aborted) setCsiLinkLoading(false); });
+    return () => controller.abort();
   }, [currentRunId, csiSelection, csiProjectId]);
 
   const sameArrays = (devices: (Receiver | Transmitter)[]) =>
@@ -1266,6 +1286,9 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
   const trajectoryTimes = !historicalRun && !csiStale && !csiExpired
     && csiRun?.mode === 'trajectory' && csiRun.rxIds[0] === trajectoryReceiver.id
     ? csiRun.timeSeconds : route.timeSeconds;
+  const sampling = trajectorySampling(trajectoryTimes, mobilityIntervalMs, {
+    speedKmh: mobilitySpeedKmh, tttMs: handoverConfig.timeToTriggerMs, txCount: txs.length,
+  });
   const txPorts = antennaPortCount(tx.antennaArraySize, solverOptions.txPolarization);
   const rxPorts = antennaPortCount(rx.antennaArraySize, solverOptions.rxPolarization);
   const staticEstimate = txArraysMatch && rxArraysMatch
@@ -1284,9 +1307,24 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
         '统一 CSI 张量要求各 UE 阵列等尺寸。混合阵列可在链路诊断生成逐链路 CIR。',
       )
     : tooLargeReason(staticEstimate?.cfrBytes));
-  const trajectoryDisabledReason = unavailableReason ?? txArrayReason ?? (route.waypoints.length < 2
-    ? t('Draw a route with at least two distinct points for this UE.', '请为这个 UE 绘制至少包含两个不同控制点的轨迹。')
-    : tooLargeReason(trajectoryEstimate?.cfrBytes));
+  const routeProblem = () => {
+    if (route.problem?.kind === 'too_many_controls') return t(
+      `At most ${MAX_TRAJECTORY_SAMPLES} distinct consecutive controls can be traced at once. Split or simplify this route.`,
+      `单次运行最多保留 ${MAX_TRAJECTORY_SAMPLES} 个连续不重合的控制点。请分段或简化路线。`);
+    if (route.problem?.kind === 'terrain') {
+      const p = route.problem.point;
+      const xy = `E ${p.x.toFixed(2)} m · N ${p.y.toFixed(2)} m`;
+      return t(`Missing terrain elevation at ${xy}. Move the route onto the terrain mesh.`,
+        `${xy} 处缺少地形高程。请将该段移至地形网格内。`);
+    }
+    if (route.problem?.kind === 'timing') return t('Check the route, speed and sample interval.', '请检查轨迹、速度与采样间隔。');
+    if (!sampling) return t('Draw a route with at least two distinct points for this UE.', '请为这个 UE 绘制至少包含两个不同控制点的轨迹。');
+    if (sampling.exceedsLinkLimit) return t(
+      `Limit of ${MAX_LINK_SNAPSHOTS} links exceeded. For ${txs.length} APs, use at most ${sampling.maxSamplesByLinks} samples. Increase the interval, shorten the route or remove APs.`,
+      `超出 ${MAX_LINK_SNAPSHOTS} 条链路快照上限。${txs.length} 个 AP 最多允许 ${sampling.maxSamplesByLinks} 个样点。请增大间隔、缩短路线或减少 AP。`);
+    return undefined;
+  };
+  const trajectoryDisabledReason = unavailableReason ?? txArrayReason ?? routeProblem() ?? tooLargeReason(trajectoryEstimate?.cfrBytes);
 
   const handleCsiRun = (mode: CsiRunMode) => {
     if (csiTask.busy || (mode === 'static' ? staticDisabledReason : trajectoryDisabledReason)) return;
@@ -1304,6 +1342,11 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
         speedKmh: mobilitySpeedKmh, combineMode: mobilityCombineMode, handover: handoverConfig,
       } : {}),
     };
+    if (runProjectId && sceneVisual) {
+      const objects = new Set(input.buildings.map(object => object.id));
+      const bindings = sceneVisual.bindings.filter(binding => objects.has(binding.id));
+      if (bindings.length) input.sceneVisual = { glb: sceneVisual.glb, bindings };
+    }
     void csiTask.run(input, run => {
       if (runProjectId) history.refresh();
       if (key !== currentCsiKey.current(mode, receiver.id)) {
@@ -1315,6 +1358,26 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
       setCsiResult({ run, key, projectId: runProjectId });
       setExpiredRunId(null);
       setLiveCsiSelection({ txId: run.txIds.includes(tx.id) ? tx.id : run.txIds[0], rxId: run.rxIds.includes(receiver.id) ? receiver.id : run.rxIds[0], sampleIndex: 0 });
+    });
+  };
+
+  const openRecordedSample = (runId: string, selection: CsiSelection) => {
+    void history.open(runId, () => setHistorySelection({ runId, selection }));
+  };
+
+  const handleRefinement = (input: CsiRefinementRequest) => {
+    if (temporary || csiTask.busy || !backendOnline || history.pendingId || !csiSelection
+        || currentRunId !== input.parentRunId || projectId !== input.projectId) return;
+    setSubmittedCsiMode('refine');
+    setCsiIssue(null);
+    const stillInSourceView = history.trackView();
+    void csiTask.run(input, run => {
+      history.refresh();
+      if (!stillInSourceView() || activeCsiRunId.current !== input.parentRunId) {
+        setCsiIssue(['Local result saved to CSI run history.', '局部精算结果已保存到 CSI 运行历史。']);
+        return;
+      }
+      openRecordedSample(run.runId, { ...csiSelection, sampleIndex: run.refinement!.localCenterIndex });
     });
   };
 
@@ -1465,6 +1528,7 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
   const showingCoverage = previewing && simulationTask === 'coverage';
   const showingDiagnostics = previewing && simulationTask === 'diagnostics';
   const csiPaths = currentRunId ? csiLink?.paths ?? EMPTY_PATHS : EMPTY_PATHS;
+  const isolatedRay = showingCsi && csiLink && (!csiRunning || historicalRun || csiRunning === 'refine') ? focusedRay : null;
   const hasDiagnosticRays = matrixPaths.length > 0 || paths.length > 0;
   const hasSavedRays = hasDiagnosticRays || csiPaths.length > 0;
   const liveCoverageView = showingCoverage && coverageView === 'current' && !!radioMap;
@@ -1472,6 +1536,10 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
   const showingCsiSelection = (showingCsi || overlayCsi) && currentRunId ? csiSelection : null;
   const selectedTrajectorySample = !!showingCsiSelection && csiRun?.mode === 'trajectory';
   const trajectoryView = showingCsi && selectedTrajectorySample;
+  const playback = useTrajectoryPlayback(csiRun, csiSelection, selectCsiSample,
+    trajectoryView && (!csiRunning || !!historicalRun), projectId);
+  const pausePlayback = playback.pause;
+  useEffect(() => { if (history.pendingId) pausePlayback(); }, [history.pendingId, pausePlayback]);
   const previewPositions = selectedTrajectorySample ? csiRun?.rxPositions : undefined;
   const previewIndex = showingCsiSelection?.sampleIndex ?? 0;
   const previewPosition = previewPositions?.[previewIndex]?.[0];
@@ -1556,6 +1624,14 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
   return (
     <div id="sionna-rt-studio-app-frame" className="studio-frame text-[var(--text-hi)]">
       <TopNav health={health} autosaveStatus={autosaveStatus} onRetryAutosave={retryAutosave}
+        historyCount={history.count} historyLoading={history.loading} onOpenHistory={() => {
+          openSimulation('csi');
+          requestAnimationFrame(() => {
+            const picker = document.getElementById('select-csi-history');
+            picker?.scrollIntoView({ block: 'center' });
+            picker?.focus({ preventScroll: true });
+          });
+        }}
         projectState={projectState} projectId={projectId} onImportProject={handleImportProject} onResetProject={() => {
           if (!resettingRef.current && !replacingAutosave.current) setProjectPrompt('reset');
         }}
@@ -1657,10 +1733,15 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
               ))}
             </div>
             {showingCsi && historicalRun ? (
-              <p id="csi-history-radio-settings" className="ml-auto readout text-xs text-slate-600">
-                {t('Saved settings', '归档设置')} · {historicalRun.carrierFrequencyGhz} GHz
-                {historicalRun.systemBandwidthMhz != null && ` · ${historicalRun.systemBandwidthMhz} MHz`}
-              </p>
+              <div className="ml-auto flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
+                <p id="csi-history-radio-settings" className="readout text-xs text-slate-600">
+                  {t('Saved settings', '归档设置')} · {historicalRun.carrierFrequencyGhz} GHz
+                  {historicalRun.systemBandwidthMhz != null && ` · ${historicalRun.systemBandwidthMhz} MHz`}
+                </p>
+                <button id="btn-return-current-csi" type="button" className="studio-tool" onClick={history.close}>
+                  {t('Back to current project', '返回当前项目')}{returnSample !== null && ` #${returnSample}`}
+                </button>
+              </div>
             ) : (
               <details className="relative ml-auto">
                 <summary id="simulation-settings-trigger" className="studio-tool list-none [&::-webkit-details-marker]:hidden">
@@ -1687,13 +1768,18 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
             solverCheck={editingScene && editor.solverMesh}
             solverObjects={editingScene && editor.solverMesh ? currentInspection?.objects : undefined}
             sceneName={historicalSnapshot ? t('Saved CSI scene', 'CSI 运行快照') : coverageViewport ? coverageViewport.scene.name : sceneName}
-            sceneVisual={historicalSnapshot ? undefined : coverageViewport ? coverageViewport.scene.visual : sceneVisual}
+            archive={historicalSnapshot && {
+              kind: historicalSnapshot.run.refinement ? 'local' : historicalSnapshot.run.mode,
+              appearance: historicalSnapshot.snapshot.appearance ?? 'legacy',
+            }}
+            sceneVisual={historicalSnapshot ? historicalSnapshot.snapshot.visual : coverageViewport ? coverageViewport.scene.visual : sceneVisual}
             sceneFloor={showingCoverage && floorForCoverage ? floorForCoverage
               : !historicalSnapshot && sceneFloors.includes(sceneFloor ?? '') ? sceneFloor : undefined}
             solverRoofs={historicalSnapshot ? undefined : coverageViewport ? coverageViewport.scene.roofs : solverRoofs}
             buildings={archivedBuildings ?? coverageViewport?.scene.buildings ?? buildings} anchor={viewedAnchor}
             tx={viewedTx} rx={viewedRx} txs={viewedTxs} rxs={viewedRxs}
             paths={shownPaths} matrixPaths={showingDiagnostics || liveCoverageView ? matrixPaths : undefined}
+            isolatedRay={isolatedRay?.path ?? null}
             showRaysOnHeatmap={showRaysOnHeatmap && liveCoverageView} radioMap={showingCoverage ? shownCoverageMap : null}
             rmColormap={rmColormap} rmAutoRange={coverageAutoRange} rmVmin={coverageVmin} rmVmax={coverageVmax}
             onPlaceDevice={placeDevice} onSelectDevice={selectDevice} deploymentSelection={deploymentSelection}
@@ -1705,10 +1791,18 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
             mobilityRxPosition={previewPosition ? { x: previewPosition[0], y: previewPosition[1], z: previewPosition[2] } : null}
             mobilityRxHeading={previewHeading}
             trajectoryPoints={trajectoryView ? sampledTrack : deploying ? trajectoryPoints : EMPTY_TRACK}
+            playback={playback.canPlay && playback.trace ? playback : undefined}
             waypointFrame={trajectoryView ? 'ENU_m'
               : Object.hasOwn(waypointFrameByRxId, viewedRx.id) ? waypointFrameByRxId[viewedRx.id] : undefined}
             setTrajectoryPoints={setTrajectoryPoints}
           />
+          {isolatedRay && <div id="csi-ray-focus"
+            className="absolute left-2 top-2 z-10 flex max-w-[calc(100%-105px)] flex-wrap items-center gap-1.5 rounded-md border border-[var(--line)] bg-white/95 px-2 py-1.5 text-[11px] text-slate-800">
+            <strong>{t('Isolated ray', '单径查看')}</strong>
+            <span className="readout">{t(...pathIdentity(isolatedRay))} · {isolatedRay.path.receivedPowerDbm.toFixed(2)} dBm</span>
+            <button id="btn-csi-clear-focus" type="button" className="cursor-pointer text-[var(--accent-deep)] underline"
+              onClick={() => setFocusedRay(null)}>{t('Restore preview', '恢复预览')}</button>
+          </div>}
           {showingCoverage && shownCoverageMap && (
             <div className="pointer-events-none absolute bottom-2 right-2 z-10">
               <CoverageLegend radioMap={shownCoverageMap} colormap={rmColormap} autoRange={coverageAutoRange} vmin={coverageVmin} vmax={coverageVmax} />
@@ -1721,13 +1815,28 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
           {simulationTask !== 'diagnostics' && <ExperimentPresets open={presetsOpen} setOpen={setPresetsOpen}
             selected={selectedPreset} busy={packageLoading} disabled={!backendOnline} error={packageError}
             onLoad={id => void loadExperimentPreset(id)} />}
-          <div hidden={simulationTask !== 'csi'}>
-            {!temporary && <CsiHistoryPicker history={history} id="select-csi-history" online={backendOnline} />}
+          <div key={`${projectId}-${importCount}`} hidden={simulationTask !== 'csi'}>
+            {!temporary && <CsiHistoryPicker history={history} id="select-csi-history" online={backendOnline}
+              returnToFailure={csiFailed && !historicalRun} />}
             <CsiPreviewPanel
-              run={csiRun} stale={csiStale} expired={csiExpired} running={csiRunning} active={showingCsi} historical={!!historicalRun}
+              run={csiRun} stale={csiStale} expired={csiExpired} running={csiRunning} playback={playback} historical={!!historicalRun}
               error={csiIssue ? t(...csiIssue) : ''}
-              presetMode={presetMode} jobStatus={renderTaskStatus(csiTask)}
-              sampling={trajectorySampling(trajectoryTimes, mobilityIntervalMs)}
+              presetMode={presetMode}
+              jobStatus={csiFailed ? <CsiJobFailure mode={submittedCsiMode} job={csiTask.job} error={csiTask.error}
+                retry={csiTask.canRetry && backendOnline ? csiTask.retry : undefined}
+                checkHistory={temporary ? undefined : () => {
+                  history.refresh();
+                  const panel = document.getElementById('select-csi-history-panel');
+                  panel?.focus({ preventScroll: true });
+                  panel?.scrollIntoView({ block: 'start' });
+                }} /> : submittedCsiMode === 'refine' && csiTask.job?.status === 'succeeded' ? null : renderTaskStatus(csiTask)}
+              sampling={sampling} temporary={temporary}
+              refining={submittedCsiMode === 'refine'} onRefine={handleRefinement}
+              refinementDisabled={!backendOnline || !!history.pendingId}
+              onReturnToParent={() => {
+                const source = csiRun?.refinement;
+                if (source && csiSelection) openRecordedSample(source.parentRunId, { ...csiSelection, sampleIndex: source.centerSampleIndex });
+              }}
               staticDisabledReason={staticDisabledReason} trajectoryDisabledReason={trajectoryDisabledReason}
               mixedArrays={{ static: !txArraysMatch || !rxArraysMatch, trajectory: !txArraysMatch }}
               staticEstimate={staticEstimate} trajectoryEstimate={trajectoryEstimate}
@@ -1750,8 +1859,9 @@ function StudioApp({ initialProject, initialProjectId, startTemporary, unreadabl
                 setCsiOutput(output);
                 setCsiIssue(null);
               }}
-              onRun={handleCsiRun} selection={csiSelection} onSelect={selectCsiSample}
+              onRun={handleCsiRun} selection={csiSelection}
               link={csiLink} linkLoading={csiLinkLoading} linkError={csiLinkError}
+              focusedRay={isolatedRay} onFocusRay={setFocusedRay}
               onOpenTrajectory={route.waypoints.length < 2 ? openDeploymentRoute : undefined}
               onOpenDiagnostics={() => openSimulation('diagnostics', true)}
               onOpenExport={() => openWorkspace('export')}

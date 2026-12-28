@@ -14,6 +14,9 @@ JobKind = Literal["csi", "coverage"]
 JobStatus = Literal["queued", "running", "cancelling", "succeeded", "failed", "cancelled"]
 JobStage = Literal["waiting", "preparing", "tracing", "processing", "saving", "finished"]
 
+# The solver runtime belongs to the process, even when several APIs share it.
+SOLVER_LOCK = Lock()
+
 # Coverage grids can contain hundreds of thousands of Pydantic cells each.
 _MAX_RETAINED_COVERAGE_GRIDS = 2
 
@@ -30,6 +33,14 @@ class SimulationJobConflict(Exception):
     pass
 
 
+class SimulationFailure(RuntimeError):
+    """A stable, localizable failure code alongside the diagnostic message."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 @dataclass(eq=False)
 class _Job:
     id: str
@@ -41,6 +52,7 @@ class _Job:
     can_cancel: bool = True
     result: object | None = None
     error: str | None = None
+    error_code: str | None = None
 
 
 class SimulationJobContext:
@@ -110,6 +122,13 @@ class SimulationJobQueue:
                 job.can_cancel = False
             return self._snapshot(job)
 
+    def join(self) -> None:
+        """Drain accepted work after the owning stdio host has stopped receiving requests."""
+        with self._lock:
+            worker = self._worker
+        if worker is not None:
+            worker.join()
+
     def _snapshot(self, job: _Job) -> dict:
         return {
             "jobId": job.id,
@@ -119,6 +138,7 @@ class SimulationJobQueue:
             "queuePosition": self._pending.index(job) + 1 if job.status == "queued" else None,
             "canCancel": job.can_cancel,
             "error": job.error,
+            **({"errorCode": job.error_code} if job.error_code else {}),
             "result": job.result,
         }
 
@@ -161,7 +181,7 @@ class SimulationJobQueue:
 
     def _run(self, job: _Job) -> None:
         context = SimulationJobContext(job, self._lock)
-        result, error = None, None
+        result, error, error_code = None, None, None
         try:
             context.checkpoint()
             assert job.run is not None
@@ -171,11 +191,14 @@ class SimulationJobQueue:
         except Exception as exc:
             traceback.print_exc()
             error = str(exc) or type(exc).__name__
+            if isinstance(exc, SimulationFailure):
+                error_code = exc.code
 
         with self._lock:
             if job.status == "cancelling":
                 self._finish(job, "cancelled")
             elif error is not None:
+                job.error_code = error_code
                 self._finish(job, "failed", error=error)
             else:
                 self._finish(job, "succeeded", result=result)

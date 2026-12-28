@@ -146,7 +146,7 @@ export function TrajectorySimulationControls({
         </label>
         <label className="space-y-1 text-xs">
           <span>{t('Sample interval (ms)', '采样间隔（ms）')}</span>
-          <NumberField id="input-trajectory-interval" integer min={25} max={500} value={intervalMs}
+          <NumberField id="input-trajectory-interval" integer min={25} value={intervalMs}
             onChange={onIntervalChange} className={inputClass} />
         </label>
       </div>

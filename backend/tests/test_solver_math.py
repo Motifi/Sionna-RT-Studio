@@ -13,6 +13,7 @@ from backend.solver import (
     _az_el,
     _beam_target,
     _beamform,
+    _build_paths,
     _channel_metrics,
     _coverage_stats,
     _default_threshold,
@@ -34,6 +35,19 @@ def _path(power_dbm: float, delay_ns: float, ptype: str = "LOS") -> PropagationP
         type=ptype, order=0 if ptype == "LOS" else 1, distance=1.0,
         pathLossDb=0.0, receivedPowerDbm=power_dbm, delayNs=delay_ns,
     )
+
+
+class TestPathInspection(unittest.TestCase):
+    def test_signed_doppler_survives_power_sorting_and_invalid_values_are_missing(self):
+        angles = np.zeros(3)
+        paths, maximum = _build_paths(
+            np.ones(3, dtype=bool), np.array([2e-9, 3e-9, 6e-9]), np.array([[1, 3, 2]]),
+            np.array([7.5, -22, np.nan]), np.zeros((0, 3)), np.zeros((0, 3, 3)),
+            angles, angles, angles, angles, [0, 0, 1], [2, 0, 1], 0.0,
+        )
+        self.assertEqual(maximum, 22)
+        self.assertEqual([(p.id, p.dopplerHz) for p in paths],
+                         [("path_1", -22), ("path_2", None), ("path_0", 7.5)])
 
 
 class TestAzEl(unittest.TestCase):
@@ -254,6 +268,29 @@ class TestMobilityAggregation(unittest.TestCase):
         )
         self.assertAlmostEqual(weak_reachable_step.receivedPowerDbm, -250.0)
         self.assertEqual(weak_reachable_step.numPaths, 1)
+
+    def test_a3_uses_path_counts_instead_of_a_power_cutoff(self):
+        powers = [(-250, None), (-240, -220), (-240, -220), (None, None), (None, -200)]
+        positions = [[i, 0, 1.5] for i in range(len(powers))]
+        steps = [_mobility_step(i, pos, self.specs, [
+            ([_path(power, 0)] if power is not None else [], 0) for power in row
+        ], "sum") for i, (pos, row) in enumerate(zip(positions, powers))]
+        from backend.handover import analyze_handover
+        from backend.models import HandoverConfig
+
+        # Keep the single-observation case. The half-second before it cannot
+        # count toward TTT, and the subsequent outage clears the candidate.
+        one = analyze_handover([s.perTx for s in (steps[0], *steps[2:])],
+                               [0, 0.5, 0.5, 0.5], HandoverConfig())
+        self.assertEqual(one.servingTxIds, ["tx1", "tx1", None, "tx2"])
+        self.assertEqual(one.handoverCount, 0)
+        self.assertEqual(one.instantaneousChangeCount, 1)
+        result = analyze_handover([s.perTx for s in steps], [0] + [0.5] * 4, HandoverConfig())
+        self.assertEqual(result.servingTxIds, ["tx1", "tx1", "tx2", None, "tx2"])
+        self.assertEqual(result.events[0].firstQualifiedStep, 1)
+        self.assertEqual(result.events[0].elapsedMs, 500)
+        self.assertEqual(result.handoverCount, 1)
+        self.assertEqual(result.instantaneousChangeCount, 1)
 
 
 class TestDeviceElevation(unittest.TestCase):

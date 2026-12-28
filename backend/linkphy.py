@@ -21,13 +21,17 @@ Mitsuba/DrJit ray tracing (backend/requirements-phy.txt to install).
 from __future__ import annotations
 
 import importlib.util
+from importlib.machinery import PathFinder
 from typing import Callable
 
 
 def phy_available() -> bool:
-    """True when the optional Sionna PHY package is importable (no import cost)."""
+    """Probe module locations without running the parent package's RT initializer."""
     try:
-        return importlib.util.find_spec("sionna.phy") is not None
+        parent = importlib.util.find_spec("sionna")
+        paths = parent.submodule_search_locations if parent is not None else None
+        # A dotted util.find_spec imports sionna first, including RT and font caches.
+        return paths is not None and PathFinder.find_spec("sionna.phy", paths) is not None
     except Exception:
         return False
 

@@ -2,6 +2,7 @@
 from threading import Event, Lock
 from time import monotonic, sleep
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from backend.simulation_jobs import SimulationJobConflict, SimulationJobQueue, SimulationQueueFull
@@ -122,6 +123,20 @@ class TestSimulationJobQueue(unittest.TestCase):
         self.assertIsNone(self.queue.get(coverage[0]))
         self.assertEqual(self.queue.get(csi)["result"], "summary")
         self.assertEqual([self.queue.get(job)["result"] for job in coverage[1:]], [1, 2])
+
+    def test_failed_jobs_report_only_explicit_public_codes(self):
+        from backend.simulation_jobs import SimulationFailure
+
+        with patch("backend.simulation_jobs.traceback.print_exc"):
+            for error, code in [(SimulationFailure("CSI_ARCHIVE_LOCATION", "invalid stage"), "CSI_ARCHIVE_LOCATION"),
+                                (ValueError("bad input"), None)]:
+                def fail(ctx):
+                    raise error
+                ident = self.queue.submit("csi", fail)["jobId"]
+                job = self.wait_for(ident, "failed")
+                self.assertEqual(job.get("errorCode"), code)
+                self.assertEqual(job["error"], str(error))
+                self.assertIsNone(job["result"])
 
     def test_finished_history_is_bounded_and_retains_most_recent_result(self):
         jobs = []
