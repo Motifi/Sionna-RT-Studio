@@ -326,7 +326,7 @@ def _verify_archives(origin, output, inputs, health, results, restart):
         export_path = route + "/export" + suffix
         archive = request(origin, export_path, {})
         folder = output / f"csi-{name}"
-        folder.mkdir(exist_ok=True)
+        folder.mkdir()
         (output / f"csi-{name}.zip").write_bytes(archive)
         with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
             manifest = json.loads(bundle.read("manifest.json"))
@@ -341,7 +341,7 @@ def _verify_archives(origin, output, inputs, health, results, restart):
                 assert sha256(bundle.read(member)).hexdigest() == expected, member
             bundle.extractall(folder)
             data = bundle.read("csi.npz")
-        archived = json.loads((folder / "request.json").read_text(encoding="utf-8"))
+            archived = json.loads(bundle.read("request.json"))
         assert archived["projectId"] == project_id
         assert archived["mode"] == config["mode"]
         assert archived["options"]["pathSeed"] == config["options"]["pathSeed"]
@@ -349,9 +349,9 @@ def _verify_archives(origin, output, inputs, health, results, restart):
         env.pop("PYTHONPATH", None)
         env.pop("PYTHONHOME", None)
         replay_path = folder / "csi-replay.npz"
-        replay_path.unlink(missing_ok=True)
-        with (folder / "replay.log").open("wb") as log:
-            subprocess.run([sys.executable, "-B", "replay_csi.py"], cwd=folder, env=env,
+        with (folder / "replay.log").open("xb") as log:
+            subprocess.run([sys.executable, "-I", "-B", str(ROOT / "backend/csi_replay.py"),
+                            str(folder.absolute())], cwd=ROOT, env=env,
                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=180)
         with np.load(io.BytesIO(data), allow_pickle=False) as studio, np.load(replay_path, allow_pickle=False) as replay:
             _compare_replay(studio, replay)

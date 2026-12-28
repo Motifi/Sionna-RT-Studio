@@ -6,7 +6,7 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { ChevronDown, FileDown, FileUp, FolderOpen, RotateCcw } from 'lucide-react';
 import type { BackendHealth } from '../api';
-import { createProjectDocument, type ProjectAutosaveStatus, type StudioProjectState } from '../project';
+import { createProjectDocument, InvalidProjectIdError, type ProjectAutosaveStatus, type StudioProjectState } from '../project';
 import { AboutStudio } from './AboutStudio';
 import { downloadFile } from './downloadFile';
 import { useI18n, type LocalizedText } from '../i18n';
@@ -21,19 +21,22 @@ interface TopNavProps {
   recoveryError?: string;
   projectState: StudioProjectState;
   projectId: string;
-  onImportProject: (text: string) => void;
+  onImportProject: (text: string) => { oldSchema: boolean };
+  historyCount?: number;
+  historyLoading: boolean;
+  onOpenHistory: () => void;
   onResetProject: () => void;
 }
 
 export function TopNav({
   health, autosaveStatus, onRetryAutosave, onReplaceUnreadableAutosave, recoveryError,
-  projectState, projectId, onImportProject, onResetProject,
+  projectState, projectId, onImportProject, onResetProject, historyCount, historyLoading, onOpenHistory,
 }: TopNavProps) {
   const { t, locale, setLocale } = useI18n();
   const projectMenu = useRef<HTMLDetailsElement>(null);
   const projectInput = useRef<HTMLInputElement>(null);
   const [projectImporting, setProjectImporting] = useState(false);
-  const [projectMessage, setProjectMessage] = useState<{ kind: 'success' | 'error'; text: LocalizedText } | null>(null);
+  const [projectMessage, setProjectMessage] = useState<{ kind: 'success' | 'error' | 'import'; text: LocalizedText } | null>(null);
 
   useEffect(() => {
     const dismissOutside = (event: PointerEvent) => {
@@ -61,7 +64,10 @@ export function TopNav({
         'sionna_rt_studio_project.json',
         'application/json',
       );
-      setProjectMessage({ kind: 'success', text: ['Project file exported.', '项目文件已导出。'] });
+      setProjectMessage({ kind: 'success', text: [
+        'Settings exported. CSI runs are stored separately on this device.',
+        '项目设置已导出。CSI 运行记录单独保存在本机。',
+      ] });
     } catch (error) {
       const detail = error instanceof Error ? ` ${error.message}` : '';
       setProjectMessage({
@@ -78,16 +84,23 @@ export function TopNav({
     setProjectImporting(true);
     setProjectMessage(null);
     try {
-      onImportProject(await file.text());
+      const { oldSchema } = onImportProject(await file.text());
       setProjectMessage({
-        kind: 'success',
-        text: [`Loaded ${file.name}. Computed results were cleared.`, `已载入 ${file.name}。已清除旧的计算结果。`],
+        kind: 'import',
+        text: oldSchema
+          ? [`Loaded ${file.name}. This older format receives a new project ID. Earlier runs stay with their original project.`,
+            `已载入 ${file.name}。旧格式已分配新项目 ID。原有运行仍归原项目所有。`]
+          : [`Loaded ${file.name}. The current preview was cleared. Saved runs are unchanged.`,
+            `已载入 ${file.name}。当前预览已清空，已保存的运行不受影响。`],
       });
     } catch (error) {
       const detail = error instanceof Error ? ` ${error.message}` : '';
       setProjectMessage({
         kind: 'error',
-        text: [`Could not import the project file.${detail}`, `无法导入项目文件。${detail}`],
+        text: error instanceof InvalidProjectIdError
+          ? ['A v5 project ID must have lowercase UUID format with hyphens and cannot be all zeros. Your current project is unchanged.',
+            'v5 项目 ID 须使用带连字符的小写 UUID 格式，不能全为零。当前项目未更改。']
+          : [`Could not import the project file.${detail}`, `无法导入项目文件。${detail}`],
       });
     } finally {
       setProjectImporting(false);
@@ -141,10 +154,29 @@ export function TopNav({
                 <RotateCcw size={16} aria-hidden="true" />
                 {t('Reset Studio', '重置实验台')}
               </button>
-              {projectMessage && <p
+              {projectMessage && <div
+                id={projectMessage.kind === 'import' ? 'project-import-history' : undefined}
                 role={projectMessage.kind === 'error' ? 'alert' : 'status'}
-                className={`border-t border-[var(--line)] px-2 py-1.5 text-xs break-words ${projectMessage.kind === 'error' ? 'text-[var(--bad)]' : 'text-[var(--text-mid)]'}`}
-              >{t(...projectMessage.text)}</p>}
+                className={`grid gap-1.5 border-t border-[var(--line)] px-2 py-1.5 text-xs leading-relaxed break-words ${projectMessage.kind === 'error' ? 'text-[var(--bad)]' : 'text-[var(--text-mid)]'}`}
+              >
+                <p>{t(...projectMessage.text)}</p>
+                {projectMessage.kind === 'import' && <>
+                  <p>{t('Project JSON excludes CSI results. History is linked by project ID on this device.',
+                    '项目 JSON 不包含 CSI 结果。本机按项目 ID 关联历史。')}</p>
+                  {historyLoading ? <p>{t('Checking local history…', '正在检查本机历史…')}</p>
+                    : historyCount === undefined ? <p>{t('Local history could not be verified.', '暂时无法核实本机历史。')}</p>
+                    : historyCount === 0 ? <p>{t('0 runs on this device. Other devices may have separate histories.',
+                      '本机关联 0 次运行。其他设备上的历史需在原设备查看。')}</p>
+                    : <button id="btn-import-history" type="button"
+                      className="cursor-pointer text-left font-semibold text-[var(--accent-deep)] underline"
+                      onClick={() => {
+                        if (projectMenu.current) projectMenu.current.open = false;
+                        onOpenHistory();
+                      }}>
+                      {t(`Open CSI run history · ${historyCount} saved locally`, `查看 CSI 运行历史 · 本机关联 ${historyCount} 次`)}
+                    </button>}
+                </>}
+              </div>}
             </div>
           </details>
         </div>

@@ -351,7 +351,18 @@ export function newProjectId(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+export class InvalidProjectIdError extends Error {}
+
+// v5 preserves existing non-nil identifiers from earlier exporters. New IDs are v4.
+function assertProjectId(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || value === '00000000-0000-0000-0000-000000000000' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) {
+    throw new InvalidProjectIdError('The project ID is invalid.');
+  }
+}
+
 export function createProjectDocument(state: StudioProjectState, projectId = newProjectId()): StudioProjectDocument {
+  assertProjectId(projectId);
   return {
     format: 'SionnaRTStudio Project',
     schemaVersion: PROJECT_SCHEMA_VERSION,
@@ -362,6 +373,10 @@ export function createProjectDocument(state: StudioProjectState, projectId = new
 }
 
 export function parseProjectDocument(value: string | unknown): StudioProjectDocument {
+  return parseProjectImport(value).project;
+}
+
+export function parseProjectImport(value: unknown): { project: StudioProjectDocument; oldSchema: boolean } {
   let parsed: unknown;
   try {
     parsed = typeof value === 'string' ? JSON.parse(value) : value;
@@ -383,11 +398,11 @@ export function parseProjectDocument(value: string | unknown): StudioProjectDocu
     throw new Error('The project file is incomplete or contains invalid settings.');
   }
   const projectId = parsed.schemaVersion === PROJECT_SCHEMA_VERSION ? parsed.projectId : newProjectId();
-  if (typeof projectId !== 'string' ||
-      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(projectId)) {
-    throw new Error('The project ID is invalid.');
-  }
-  return { format: 'SionnaRTStudio Project', schemaVersion: PROJECT_SCHEMA_VERSION, projectId, savedAtUtc: parsed.savedAtUtc, state };
+  assertProjectId(projectId);
+  return {
+    project: { format: 'SionnaRTStudio Project', schemaVersion: PROJECT_SCHEMA_VERSION, projectId, savedAtUtc: parsed.savedAtUtc, state },
+    oldSchema: parsed.schemaVersion !== PROJECT_SCHEMA_VERSION,
+  };
 }
 
 export class UnreadableAutosaveError extends Error {
@@ -412,10 +427,7 @@ function parseStoredProject(value: unknown) {
         original.schemaVersion > PROJECT_SCHEMA_VERSION) {
       throw new FutureAutosaveError();
     }
-    return {
-      project: parseProjectDocument(original),
-      oldSchema: isRecord(original) && original.schemaVersion !== PROJECT_SCHEMA_VERSION,
-    };
+    return parseProjectImport(original);
   } catch (error) {
     if (error instanceof FutureAutosaveError) throw error;
     throw new UnreadableAutosaveError(error);

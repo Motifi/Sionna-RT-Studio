@@ -29,6 +29,7 @@ import {
   WaypointFrame,
 } from './types';
 import { withRequestTimeout } from './utils';
+import { CsiIdentityError, matchesCsiIdentity } from './lib/csiOwnership';
 
 // Request budgets. A solve or export is genuinely slow (ray tracing, radio
 // maps, mobility batches), so its ceiling is generous — it exists to surface a
@@ -84,8 +85,8 @@ export interface MobilityExecution {
   solveTimeMs: number;
 }
 
-// A3-event handover parameters (3GPP): a neighbor must exceed the serving cell
-// by hysteresisDb continuously for timeToTriggerMs before a handover fires.
+// Sampled RSS approximation. v3 credits intervals only between successive
+// qualifying observations of the same neighbor.
 export interface HandoverConfig {
   hysteresisDb: number;
   timeToTriggerMs: number;
@@ -100,11 +101,15 @@ export interface HandoverEvent {
   toTxId: string;
   toTxName: string;
   pingPong: boolean;
+  firstQualifiedStep?: number | null;
+  firstQualifiedS?: number | null;
+  elapsedMs?: number | null;
 }
 
 // A3 association over the mobility per-Tx RSS series. instantaneousChangeCount
 // is the hysteresis-free baseline (how often the raw best server flips).
 export interface HandoverAnalysis {
+  associationVersion?: number;
   hysteresisDb: number;
   timeToTriggerMs: number;
   pingPongWindowS: number;
@@ -113,6 +118,48 @@ export interface HandoverAnalysis {
   handoverCount: number;
   pingPongCount: number;
   instantaneousChangeCount: number;
+}
+
+/** Times on the parent clock. Indices belong to the underlying observed run. */
+export interface WindowSwitch {
+  from: string;
+  to: string;
+  timeS: number;
+  stepIndex: number;
+  pingPong: boolean;
+  firstQualifiedS: number;
+  creditedFromS: number;
+  previousMs: number;
+  elapsedMs: number;
+}
+
+export interface WindowReplay {
+  count: number;
+  firstTxId: string | null;
+  events: WindowSwitch[];
+}
+
+export interface ServingReading {
+  txId: string | null;
+  dbm: number | null;
+}
+
+export interface HandoverWindow {
+  associationVersion: number;
+  parentRunId: string;
+  localRunId: string;
+  policy: Required<HandoverConfig>;
+  startTimeS: number;
+  endTimeS: number;
+  prefixCount: number;
+  shared: { parentIndex: number; localIndex: number; timeS: number }[];
+  // The two native replays also retain all their serving readings for
+  // rescoring at the current display threshold, including outages.
+  full: WindowReplay & { serving: ServingReading[] };
+  local: WindowReplay & { serving: ServingReading[] };
+  sparseHistory: WindowReplay;
+  denseHistory: WindowReplay;
+  sparseReset: WindowReplay;
 }
 
 export interface MobilityResponse {
@@ -126,6 +173,8 @@ export type CsiRunOutput = 'cir_cfr' | 'cir';
 
 export interface CsiRunRequest extends CIRExportOptions {
   projectId?: string;
+  /** Optional local display asset, excluded from physics and replay. */
+  sceneVisual?: SceneVisual;
   fronthaulMbpsByTxId?: Record<string, number | null>;
   waypointFrame?: WaypointFrame;
   anchor?: GeoAnchor;
@@ -148,8 +197,34 @@ export interface CsiRunRequest extends CIRExportOptions {
   handover?: HandoverConfig;
 }
 
+export interface CsiRefinementRequest {
+  projectId: string;
+  parentRunId: string;
+  centerSampleIndex: number;
+  targetIntervalMs: number;
+  sourceTimes: number[];
+}
+
 export interface CsiRun {
   runId: string;
+  projectId?: string;
+  sceneId?: string;
+  refinement?: {
+    parentRunId: string;
+    centerSampleIndex: number;
+    localCenterIndex: number;
+    startTimeS: number;
+    endTimeS: number;
+    startDistanceM: number;
+    targetIntervalMs: number;
+  };
+  trajectoryContext?: {
+    anchor: GeoAnchor | null;
+    rxArray: [number, number];
+    maxDepth: number;
+    options: SolverOptions;
+    combineMode: MobilityCombineMode;
+  };
   mode: CsiRunMode;
   output: CsiRunOutput;
   txIds: string[];
@@ -177,6 +252,8 @@ export interface CsiRun {
 
 export interface CsiHistoryEntry {
   runId: string;
+  projectId: string;
+  refinement?: CsiRun['refinement'];
   createdAtUtc: string;
   mode: CsiRunMode;
   output: CsiRunOutput;
@@ -184,9 +261,13 @@ export interface CsiHistoryEntry {
   uncompressedBytes: number;
 }
 
+export type CsiAppearance = 'model' | 'geometry' | 'legacy' | 'unavailable';
+
 export interface CsiHistoryRun {
   run: CsiRun;
   snapshot: {
+    appearance?: CsiAppearance;
+    visual?: SceneVisual;
     buildings: BuildingFootprint[];
     anchor?: GeoAnchor | null;
     txs: Transmitter[];
@@ -203,6 +284,7 @@ export interface CsiSelection {
 }
 
 export interface CsiLinkPreview extends SolveResponse {
+  morePathsAvailable?: boolean;
   frequenciesHz: number[];
   magnitudeDb: (number | null)[];
 }
@@ -236,7 +318,7 @@ export class ApiRequestError extends Error {
   }
 }
 
-async function postJson<T>(url: string, body: unknown, timeoutMs = SOLVE_TIMEOUT_MS): Promise<T> {
+async function postJson<T>(url: string, body: unknown, timeoutMs = SOLVE_TIMEOUT_MS, parentSignal?: AbortSignal): Promise<T> {
   return withRequestTimeout(timeoutMs, async (signal) => {
     const res = await fetch(url, {
       method: 'POST',
@@ -245,10 +327,10 @@ async function postJson<T>(url: string, body: unknown, timeoutMs = SOLVE_TIMEOUT
       signal,
     });
     if (!res.ok) {
-      throw new Error(await errorDetail(res));
+      throw new ApiRequestError(res.status, await errorDetail(res));
     }
     return (await res.json()) as T;
-  });
+  }, parentSignal);
 }
 
 // POST JSON, return the response as a downloadable blob with the filename the
@@ -289,26 +371,51 @@ function readCsiHistory<T>(url: string): Promise<T> {
 
 const csiHistoryPath = (projectId: string) => `/api/projects/${encodeURIComponent(projectId)}/csi-runs`;
 
-export function listCsiRuns(projectId: string): Promise<CsiHistoryEntry[]> {
-  return readCsiHistory(csiHistoryPath(projectId));
+export async function listCsiRuns(projectId: string): Promise<CsiHistoryEntry[]> {
+  const entries = await readCsiHistory<CsiHistoryEntry[]>(csiHistoryPath(projectId));
+  if (!Array.isArray(entries) || entries.some(item => !matchesCsiIdentity(item, projectId))) {
+    throw new CsiIdentityError();
+  }
+  return entries;
 }
 
-export function readCsiRun(projectId: string, runId: string): Promise<CsiHistoryRun> {
-  return readCsiHistory(`${csiHistoryPath(projectId)}/${encodeURIComponent(runId)}`);
+export async function readCsiRun(projectId: string, runId: string): Promise<CsiHistoryRun> {
+  const record = await readCsiHistory<CsiHistoryRun>(`${csiHistoryPath(projectId)}/${encodeURIComponent(runId)}`);
+  if (!matchesCsiIdentity(record?.run, projectId, runId)) throw new CsiIdentityError();
+  return record;
 }
 
-export function inspectCsiLink(runId: string, selection: CsiSelection, projectId?: string): Promise<CsiLinkPreview> {
+export function replayCsiHandover(
+  runId: string, config: HandoverConfig, projectId?: string, signal?: AbortSignal,
+): Promise<HandoverAnalysis> {
+  const scope = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+  return postJson(`/api/csi-runs/${encodeURIComponent(runId)}/handover${scope}`, config, POLL_TIMEOUT_MS, signal);
+}
+
+export function compareCsiHandoverWindow(
+  projectId: string, localRunId: string, config: HandoverConfig, signal?: AbortSignal,
+): Promise<HandoverWindow> {
+  const { hysteresisDb, timeToTriggerMs, pingPongWindowS } = config;
+  return postJson(`${csiHistoryPath(projectId)}/${encodeURIComponent(localRunId)}/handover-window`,
+    { hysteresisDb, timeToTriggerMs, pingPongWindowS }, POLL_TIMEOUT_MS, signal);
+}
+
+export function inspectCsiLink(
+  runId: string, selection: CsiSelection, projectId?: string,
+  options: { signal?: AbortSignal; allPaths?: boolean } = {},
+): Promise<CsiLinkPreview> {
   const query = new URLSearchParams({
     sampleIndex: String(selection.sampleIndex),
     txId: selection.txId,
     rxId: selection.rxId,
   });
   if (projectId) query.set('projectId', projectId);
+  if (options.allPaths) query.set('allPaths', 'true');
   return withRequestTimeout(POLL_TIMEOUT_MS, async (signal) => {
     const res = await fetch(`/api/csi-runs/${encodeURIComponent(runId)}/preview?${query}`, { signal });
     if (!res.ok) throw new ApiRequestError(res.status, await errorDetail(res));
     return await res.json() as CsiLinkPreview;
-  });
+  }, options.signal);
 }
 
 export function exportCsiRun(

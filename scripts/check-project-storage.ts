@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   clearAutosavedProject, createProjectDocument, DEFAULT_CSI_SETTINGS, loadAutosavedProject,
-  parseProjectDocument, PROJECT_STORAGE_KEY, replaceUnreadableAutosave, saveAutosavedProject, type StudioProjectState,
+  parseProjectDocument, parseProjectImport, PROJECT_STORAGE_KEY, replaceUnreadableAutosave, saveAutosavedProject, type StudioProjectState,
 } from '../src/project';
 import { DEFAULT_SOLVER_OPTIONS } from '../src/types';
 
@@ -26,6 +26,17 @@ const project: StudioProjectState = {
     radioMapColormap: 'viridis', radioMapAutoRange: true, radioMapVmin: -120, radioMapVmax: -50,
   },
 };
+
+test('v5 rejects nil and noncanonical IDs, preserves non-nil historical IDs and generates UUID v4', () => {
+  const doc = createProjectDocument(project);
+  assert.match(doc.projectId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  const past = '7fdab45a-a6b1-1387-8da1-7920a9ca083f';
+  assert.equal(parseProjectDocument({ ...doc, projectId: past }).projectId, past);
+  for (const id of ['00000000-0000-0000-0000-000000000000', past.toUpperCase(), past + '\n', null, '../a']) {
+    assert.throws(() => parseProjectDocument({ ...doc, projectId: id }), /project ID is invalid/);
+    if (typeof id === 'string') assert.throws(() => createProjectDocument(project, id), /project ID is invalid/);
+  }
+});
 
 test('round trips a scene with georeferencing, tree physics, and offline visual bindings', () => {
   const state = structuredClone(project);
@@ -134,6 +145,17 @@ function setupStorage() {
     readBackup: () => records.get(`${PROJECT_STORAGE_KEY}.pre-v5`),
   };
 }
+
+test('a nil v5 ID is never silently regenerated or migrated over the original autosave', async () => {
+  const { readAutosave, readBackup, seedAutosave } = setupStorage();
+  const doc = { ...createProjectDocument(project), projectId: '00000000-0000-0000-0000-000000000000' };
+  seedAutosave(doc);
+  await assert.rejects(loadAutosavedProject(), /autosave could not be read/);
+  assert.deepEqual(readAutosave(), doc);
+  assert.equal(readBackup(), undefined);
+  await assert.rejects(saveAutosavedProject(project, doc.projectId), /project ID is invalid/);
+  assert.deepEqual(readAutosave(), doc);
+});
 
 test('restores a supported project mesh larger than the Web Storage quota', async () => {
   setupStorage();
@@ -269,6 +291,18 @@ test('migrates an existing IndexedDB v4 autosave once and keeps a rollback copy'
   assert.deepEqual(readBackup(), v4);
   await saveAutosavedProject(project, first.projectId);
   assert.equal((await loadAutosavedProject())?.projectId, first.projectId);
+});
+
+test('project import distinguishes an existing history key from a legacy document assigned a new ID', () => {
+  const source = createProjectDocument(project);
+  const { project: restored, oldSchema } = parseProjectImport(JSON.stringify(source));
+  assert.equal(oldSchema, false);
+  assert.deepEqual(restored, source);
+  const migrated = parseProjectImport(JSON.stringify({ ...source, schemaVersion: 4 }));
+  assert.equal(migrated.oldSchema, true);
+  assert.notEqual(migrated.project.projectId, source.projectId);
+  assert.deepEqual(migrated.project.state, source.state);
+  assert.throws(() => parseProjectImport('invalid'), /JSON/);
 });
 
 test('round trips a v5 project identity and an absolute ENU trajectory', () => {

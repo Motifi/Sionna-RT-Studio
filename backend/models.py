@@ -162,8 +162,10 @@ class PropagationPath(BaseModel):
     pathLossDb: float
     receivedPowerDbm: float
     delayNs: float
+    dopplerHz: float | None = None
     phasesRad: List[float] = Field(default_factory=list)
     materialsReached: List[str] = Field(default_factory=list)
+    materialSource: Literal["sionna_scene_object"] | None = None
     # Exact per-bounce interaction types (specular/diffuse/refraction/diffraction),
     # straight from paths.interactions — more precise than the coarse `type`.
     interactionKinds: List[str] = Field(default_factory=list)
@@ -403,12 +405,10 @@ class MobilityStep(BaseModel):
 
 
 class HandoverConfig(BaseModel):
-    """A3-event association parameters applied to the mobility RSS series.
+    """Sampled RSS association. TTT starts at the first qualifying observation.
 
-    ``hysteresisDb`` and ``timeToTriggerMs`` mirror the 3GPP A3 event: a
-    neighbor must exceed the serving cell by the hysteresis continuously for
-    the time-to-trigger before a handover fires. TTT is honored in seconds via
-    the waypoint spacing and receiver speed.
+    Later consecutive observations contribute elapsed time. No claim about
+    the unobserved interval before the first qualifying sample is made.
     """
     hysteresisDb: float = Field(default=3.0, ge=0.0, le=15.0)
     timeToTriggerMs: float = Field(default=160.0, ge=0.0, le=5120.0)
@@ -424,6 +424,10 @@ class HandoverEvent(BaseModel):
     toTxId: str
     toTxName: str
     pingPong: bool = False
+    # Present for new v3 calculations. Historical records keep their own event times.
+    firstQualifiedStep: int | None = None
+    firstQualifiedS: float | None = None
+    elapsedMs: float | None = None
 
 
 class HandoverAnalysis(BaseModel):
@@ -433,6 +437,9 @@ class HandoverAnalysis(BaseModel):
     per-step ``servingTxId`` (instantaneous argmax) flips — so the suppression
     of ping-pong by the A3 parameters is directly visible.
     """
+    # Missing version denotes v1. v2 added explicit reachability and outage reset.
+    # v3 starts each neighbor's dwell at its first qualifying observation.
+    associationVersion: Literal[1, 2, 3] = 1
     hysteresisDb: float
     timeToTriggerMs: float
     pingPongWindowS: float

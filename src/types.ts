@@ -114,8 +114,10 @@ export interface PropagationPath {
   pathLossDb: number;
   receivedPowerDbm: number;
   delayNs: number;
-  phasesRad: number[]; // phase shifts at each interaction
+  dopplerHz?: number | null;
+  phasesRad: number[]; // phase reference for this path
   materialsReached: string[];
+  materialSource?: 'sionna_scene_object' | null;
   // Exact per-bounce interaction types from Sionna paths.interactions.
   interactionKinds?: InteractionKind[];
   // Angles of departure (Tx) / arrival (Rx), degrees. Azimuth clockwise from

@@ -1,0 +1,38 @@
+{
+  "name": "十米参考链路",
+  "coordinateFrame": "ENU_m",
+  "blocks": [
+    {
+      "id": "lab",
+      "eastM": 5,
+      "northM": 12,
+      "lengthM": 4,
+      "widthM": 4,
+      "heightM": 6,
+      "material": "itu_concrete"
+    }
+  ],
+  "aps": [
+    {
+      "id": "ap1",
+      "eastM": 0,
+      "northM": 0,
+      "upM": 1.5,
+      "powerDbm": 20
+    }
+  ],
+  "ues": [
+    {
+      "id": "ue1",
+      "eastM": 10,
+      "northM": 0,
+      "upM": 1.5
+    }
+  ],
+  "radio": {
+    "carrierFrequencyGhz": 3.5,
+    "maxDepth": 0,
+    "subcarrierSpacingKhz": 30,
+    "numSubcarriers": 64
+  }
+}

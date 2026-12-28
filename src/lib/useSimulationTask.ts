@@ -20,7 +20,10 @@ function delay(ms: number) {
   return new Promise<void>(resolve => window.setTimeout(resolve, ms));
 }
 
-export function useSimulationTask<Input, Output>(submit: Submit<Input, Output>) {
+export function useSimulationTask<Input, Output>(
+  submit: Submit<Input, Output>,
+  check?: (input: Input, jobId: string, snapshot: SimulationJob<Output>) => SimulationJob<Output>,
+) {
   const controller = useRef<AbortController | null>(null);
   const activeJobId = useRef<string | null>(null);
   const previous = useRef<Retry<Input, Output> | null>(null);
@@ -36,7 +39,8 @@ export function useSimulationTask<Input, Output>(submit: Submit<Input, Output>) 
     const active = new AbortController();
     controller.current = active;
     const jobId = existingId ?? newProjectId();
-    activeJobId.current = jobId;
+    // A client-generated ID alone does not establish ownership for cancellation.
+    activeJobId.current = null;
     previous.current = { input, onResult, jobId };
     setJob(null);
     setBusy(true);
@@ -55,13 +59,15 @@ export function useSimulationTask<Input, Output>(submit: Submit<Input, Output>) 
         if (active.signal.aborted) return;
         latest = await submit(input, jobId);
       }
+      if (check) latest = check(input, jobId, latest);
       if (active.signal.aborted) {
         // The project may have changed before the enqueue request was acknowledged.
-        if (active.signal.reason === PROJECT_CHANGED && latest.canCancel) {
+        if (active.signal.reason === PROJECT_CHANGED && latest.jobId === jobId && latest.canCancel) {
           void cancelSimulationJob(jobId).catch(() => {});
         }
         return;
       }
+      activeJobId.current = latest.jobId === jobId && latest.canCancel ? jobId : null;
       previous.current = { input, onResult };
       setReconnecting(false);
       setJob({ ...latest, result: null });
@@ -71,8 +77,9 @@ export function useSimulationTask<Input, Output>(submit: Submit<Input, Output>) 
         try {
           const snapshot = await pollSimulationJob<Output>(jobId, active.signal);
           if (active.signal.aborted) return;
-          latest = snapshot;
-          setJob({ ...snapshot, result: null });
+          latest = check ? check(input, jobId, snapshot) : snapshot;
+          activeJobId.current = latest.jobId === jobId && latest.canCancel ? jobId : null;
+          setJob({ ...latest, result: null });
           setReconnecting(false);
           setError('');
         } catch (cause) {

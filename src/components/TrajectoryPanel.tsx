@@ -228,7 +228,7 @@ export function TrajectoryPanel({
         </div>
         <span className="text-[11px] text-slate-500 leading-snug">
           {mobilityCombineMode === 'best_server'
-            ? t('KPIs follow the single strongest transmitter (instantaneous association); the A3 card adds the hysteresis/TTT protocol view on top.', "指标取当前最强发射端。A3 切换另行考虑迟滞与触发时间。")
+            ? t('KPIs use the strongest transmitter at each sample. A3 models hysteresis and time-to-trigger separately.', "指标取当前最强发射端。A3 切换另行考虑迟滞与触发时间。")
             : t('RSS is the non-coherent power sum over every transmitter; delay spread remains per-Tx because no inter-cell synchronization is assumed.', "RSS 为各发射端功率的非相干和。假定小区间未同步，时延扩展分别计算。")}
         </span>
       </div>
